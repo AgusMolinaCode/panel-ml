@@ -55,14 +55,23 @@ export function OrderDetailModal({ order, open, onOpenChange }: Props) {
   const [copiedSku, setCopiedSku] = React.useState(false);
   const [costMode, setCostMode] = React.useState<"product" | "manual" | "manualGain" | null>(null);
 
-  // Cotización dólar cacheada (blue + 50). Se pide una sola vez por sesión del modal
-  // y se usa tanto para el input como para convertir el costo guardado → sin race condition.
+  // Cotización dólar cacheada (casa "cripto" de dolarapi → dólar cripto venta,
+  // ~1644 hoy; antes se usaba blue venta + 50 ≈ 1615). Se pide una sola vez por
+  // sesión del modal y se usa tanto para el input como para convertir el costo
+  // guardado → sin race condition. dolarapi devuelve un ARRAY de casas.
   const dollarPromiseRef = React.useRef<Promise<number> | null>(null);
   function fetchDollarRate(): Promise<number> {
     if (!dollarPromiseRef.current) {
-      dollarPromiseRef.current = fetch("https://dolarapi.com/v1/dolares/blue")
+      dollarPromiseRef.current = fetch("https://dolarapi.com/v1/dolares")
         .then((res) => (res.ok ? res.json() : Promise.reject(new Error("dollar api"))))
-        .then((data: { venta: number }) => data.venta + 50)
+        .then((data: Array<{ casa?: string; venta?: number }>) => {
+          const cripto = Array.isArray(data) ? data.find((d) => d.casa === "cripto") : undefined;
+          const rate = cripto?.venta;
+          if (typeof rate !== "number" || !Number.isFinite(rate) || rate <= 0) {
+            throw new Error("cripto no disponible");
+          }
+          return rate;
+        })
         .catch(() => DOLLAR_BLUE_DEFAULT);
     }
     return dollarPromiseRef.current;

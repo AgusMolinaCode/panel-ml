@@ -15,7 +15,7 @@
 
 import { getSupabase } from "../lib/supabase";
 import { getOrderClaimStatus } from "../lib/ml/claims";
-import { updateOrderClaimStatus, clearOrderGain } from "../lib/db";
+import { updateOrderClaimStatus } from "../lib/db";
 
 const LOOKBACK_DAYS = 90;
 const RECENT_ORDERS_LIMIT = 75;
@@ -51,11 +51,9 @@ export async function runSyncClaims(): Promise<{ checked: number; withClaims: nu
     const results = await Promise.allSettled(
       batch.map(async (id) => {
         const claimStatus = await getOrderClaimStatus(id);
+        // Solo actualizamos el flag; NO borramos la ganancia. La exclusión del
+        // sumado mensual se hace por claim_status y la tabla la pinta en gris.
         await updateOrderClaimStatus(id, claimStatus);
-        if (claimStatus !== null) {
-          // Claim found: clear any stored gain since the order is disputed
-          await clearOrderGain(id);
-        }
         return claimStatus;
       })
     );

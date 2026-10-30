@@ -206,9 +206,8 @@ export async function syncRecentOrders(
             if (syncClaims) {
               const claimStatus = await getOrderClaimStatus(batch[j].id);
               await updateOrderClaimStatus(batch[j].id, claimStatus);
-              if (claimStatus !== null) {
-                await clearOrderGain(batch[j].id);
-              }
+              // No borramos la ganancia por reclamo (se excluye del sumado por
+              // claim_status y se muestra en gris). El clear por cancelado sigue arriba.
               // Be nice to the ML claims API rate limits
               await sleep(100);
             }

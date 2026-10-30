@@ -172,11 +172,11 @@ export function MonthlyExpenses() {
 
         // El rango ya es exactamente el calendario del mes (local) → se suma
         // directo, sin bucket por mes (el viejo bucket UTC filtraba órdenes de
-        // la madrugada ART al mes anterior). Mismas reglas que el grid:
-        // solo statuses revenue y reclamos abiertos excluidos.
+        // la madrugada ART al mes anterior). Mismas reglas que el grid y la tabla:
+        // solo statuses revenue, y órdenes con reclamo (abierto o cerrado) excluidas.
         let monthGain = 0;
         for (const order of allOrders) {
-          if (order.claim_status === "opened") continue;
+          if (order.claim_status === "opened" || order.claim_status === "closed") continue;
 
           const cost = costsData[order.id];
           const totalAmount = Number(order.total_amount) || 0;

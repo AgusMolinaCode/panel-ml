@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 import { syncRecentOrders } from "@/lib/ml/orders";
 import { runSyncClaims } from "@/worker/sync-claims";
 import { runRefreshCheck } from "@/worker/refresh-check";
-import { logSyncFinish, logSyncStart, clearGainsForOrdersWithClaims } from "@/lib/db";
+import { logSyncFinish, logSyncStart } from "@/lib/db";
 import { broadcast } from "@/lib/sse/emitter";
 
 /**
@@ -54,7 +54,8 @@ export async function POST(req: Request): Promise<NextResponse> {
     errors.push(`sync-orders: ${msg}`);
   }
 
-  // Sync claims
+  // Sync claims (actualiza flags; la ganancia NO se borra por reclamo —
+  // se excluye del sumado por claim_status y se muestra en gris en la tabla)
   let claimsLogId: number | null = null;
   try {
     claimsLogId = await logSyncStart("cron.sync-claims");
@@ -65,15 +66,6 @@ export async function POST(req: Request): Promise<NextResponse> {
     const msg = err instanceof Error ? err.message : String(err);
     if (claimsLogId !== null) await logSyncFinish(claimsLogId, "error", 0, msg).catch(() => {});
     errors.push(`sync-claims: ${msg}`);
-  }
-
-  // Clear gains for orders that have open/closed claims
-  try {
-    const cleared = await clearGainsForOrdersWithClaims();
-    if (cleared > 0) results.push(`clear-claims-gains: ${cleared} cleared`);
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    errors.push(`clear-claims-gains: ${msg}`);
   }
 
   // Broadcast so all connected frontends refresh

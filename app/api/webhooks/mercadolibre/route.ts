@@ -172,6 +172,14 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
       if (shipmentId) {
         await syncShipment(shipmentId);
       }
+    } else if ((topic === "claims" || topic === "claims_actions") && resource) {
+      // ML notifies when a claim is opened/closed on one of your sales.
+      // Resolve the claim to its order, refresh claim_status and broadcast so
+      // the monthly grid stops counting that gain immediately.
+      const claimId = parseInt(resource.split("/").pop() ?? "0", 10);
+      if (claimId) {
+        await handleClaimNotification(claimId);
+      }
     }
 
     return NextResponse.json({ ok: true });
@@ -193,10 +201,9 @@ async function syncOrder(orderId: number): Promise<void> {
 
   const claimStatus = await getOrderClaimStatus(orderId);
   await updateOrderClaimStatus(orderId, claimStatus);
-  if (claimStatus !== null) {
-    // Claim found: clear any stored gain since the order is disputed
-    await clearOrderGain(orderId);
-  }
+  // NO borramos la ganancia por reclamo: la exclusión del sumado mensual se hace
+  // por claim_status (grid/gastos) y la tabla la muestra en gris "disabled".
+  // El clear solo ocurre arriba si el status dejó de ser revenue (cancelada).
 
   if (detail.tags?.includes("paid") || detail.status === "paid") {
     await syncShipmentsForOrder(orderId);
@@ -216,4 +223,42 @@ async function syncShipment(shipmentId: number): Promise<void> {
 
   broadcast("shipment:updated", { shipmentId, orderId: shipment.order_id, status: shipment.status });
   console.log(`[webhook] Synced shipment ${shipmentId}, order=${shipment.order_id}`);
+}
+
+interface MlClaimDetail {
+  id: number;
+  resource: string;
+  resource_id: number;
+  status: string;
+}
+
+/**
+ * A claim was opened/closed on one of our sales. Resolve the claim to its
+ * order and run the normal order sync (which refreshes claim_status in the DB
+ * and broadcasts "order:updated" → the dashboard/grid re-fetch and the gain
+ * stops being counted). If anything fails, still broadcast a refresh so the
+ * UI re-reads the DB; runSyncClaims (polling + worker) will correct flags.
+ */
+async function handleClaimNotification(claimId: number): Promise<void> {
+  try {
+    const claim = await mlGet<MlClaimDetail>(`/post-purchase/v1/claims/${claimId}`);
+    if (claim.resource === "order" && claim.resource_id) {
+      await syncOrder(claim.resource_id);
+    } else if (claim.resource === "shipment" && claim.resource_id) {
+      const ship = await mlGet<MlShipment>(`/shipments/${claim.resource_id}`);
+      if (ship.order_id) {
+        await syncOrder(ship.order_id);
+      } else {
+        broadcast("order:updated", { claimId });
+      }
+    } else {
+      // payment/purchase claims or unknown shape — force a UI refresh;
+      // the flag will be reconciled by syncOrdersAction/runSyncClaims polling.
+      broadcast("order:updated", { claimId, resource: claim.resource });
+    }
+    console.log(`[webhook] Claim ${claimId} (${claim.status}/${claim.resource}) processed`);
+  } catch (err) {
+    console.error(`[webhook] Failed to process claim ${claimId}:`, err);
+    broadcast("order:updated", { claimId });
+  }
 }

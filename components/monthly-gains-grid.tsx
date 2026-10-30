@@ -184,8 +184,8 @@ export function MonthlyGainsGrid() {
         const monthMap = new Map<string, MonthlyGain>();
 
         for (const order of allOrders) {
-          // Reclamo abierto: la plata está en disputa, no va en la ganancia.
-          if (order.claim_status === "opened") continue;
+          // Reclamo abierto O cerrado: esa venta no se contabiliza (regla del usuario).
+          if (order.claim_status === "opened" || order.claim_status === "closed") continue;
 
           const cost = costsData[order.id];
           const totalAmount = Number(order.total_amount) || 0;

@@ -504,8 +504,16 @@ export function OrdersTable({ fromMs: propFromMs, toMs: propToMs }: Props) {
               ) : (
                 data?.orders.map((order) => {
                   const cost = costMap[order.id];
+                  // Órdenes con reclamo (ABIERTO O CERRADO): la ganancia no se
+                  // muestra ni se contabiliza — aunque el usuario la haya cargado.
+                  // Filtro de lectura: el gain guardado NO se borra de la DB; si
+                  // el algún día el reclamo desaparece del flag, vuelve a verse.
+                  const hasClaim = order.claim_status === "opened" || order.claim_status === "closed";
                   // Ganancia manual siempre prioriza. Si no hay: fórmula nueva
                   // desde ago-2026 (era IVA), fórmula simple antes de ago-2026.
+                  // Con reclamo la ganancia SE CALCULA IGUAL para poder verla,
+                  // pero se pinta en gris "disabled" y NO se contabiliza en los
+                  // sumados mensuales (grid y gastos fijos las excluyen).
                   const gain = cost?.gain != null
                     ? cost.gain
                     : cost
@@ -686,11 +694,15 @@ export function OrdersTable({ fromMs: propFromMs, toMs: propToMs }: Props) {
                         ) : (
                           <span
                             className={cn(
-                              "text-base font-semibold tabular-nums",
-                              gain >= 0 ? "text-success" : "text-destructive"
+                              "tabular-nums text-base",
+                              hasClaim
+                                ? "text-muted-foreground/60 line-through font-normal"
+                                : cn("font-semibold", gain >= 0 ? "text-success" : "text-destructive")
                             )}
                             title={
-                              cost
+                              hasClaim
+                                ? "Reclamo: la ganancia no se contabiliza"
+                                : cost
                                 ? `Costo: ${formatMoney(cost.cost, order.currency_id)} · Fee ${cost.ml_fee_pct}%`
                                 : ""
                             }

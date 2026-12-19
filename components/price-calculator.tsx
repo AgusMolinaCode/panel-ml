@@ -7,7 +7,8 @@ import { Input } from "./ui/input";
 import { formatMoney } from "@/lib/format";
 import {
   breakdownMLMonthlyFee,
-  SHIPPING_COST_PER_KG,
+  IMPORT_COST_PCT_DEALER,
+  IMPORT_COST_PER_KG_USD,
   LBS_TO_KG,
   type MLPriceBreakdown,
 } from "@/lib/price";
@@ -123,7 +124,7 @@ export function PriceCalculator() {
 
   // Ganancia REAL neta ML: coincide con el modelo de lib/pricing.ts
   const netGainMl = (r: MLPriceBreakdown): number =>
-    r.neto_final_ars - r.costo_total_usd * dollarValue;
+    r.neto_final_ars - r.costo_total_ars;
 
   // WhatsApp: precio simple = dealerPrice * 1.63 * dolar
   // ganancia = dealerPrice * 0.63 * dolar * multiplier
@@ -302,7 +303,7 @@ export function PriceCalculator() {
                 </div>
                 <div>
                   <p className="text-sm font-bold">Mercado Libre</p>
-                  <p className="text-[10px] text-muted-foreground">Premium + 21% comisión</p>
+                  <p className="text-[10px] text-muted-foreground">Premium + comisión 19%</p>
                 </div>
               </div>
             </div>
@@ -330,23 +331,21 @@ export function PriceCalculator() {
                 <AccordionContent value="ml">
                   <div className="space-y-1.5 text-xs">
                     <BreakdownRow label="Precio dealer" value={`USD ${mlResult.dealer_price_usd.toFixed(2)}`} />
-                    <BreakdownRow label="Peso usado" value={`${mlResult.weight_kg_used.toFixed(2)} kg (surcharge +${mlResult.surcharge_kg.toFixed(2)} kg)`} />
+                    <BreakdownRow label="Peso usado" value={`${mlResult.weight_kg.toFixed(2)} kg`} />
                     <div className="border-t border-border/60 pt-1.5 mt-1.5">
-                      <BreakdownRow label="Derechos 21%" value={`USD ${mlResult.derechos_estadistica_usd.toFixed(2)}`} />
-                      <BreakdownRow label={`Flete (${mlResult.weight_kg_used.toFixed(2)}kg × $${SHIPPING_COST_PER_KG})`} value={`USD ${mlResult.flete_usd.toFixed(2)}`} />
+                      <BreakdownRow label={`Importación peso (${mlResult.weight_kg.toFixed(2)}kg × USD ${IMPORT_COST_PER_KG_USD})`} value={`USD ${mlResult.import_cost_peso_usd.toFixed(2)}`} />
+                      <BreakdownRow label={`Importación valor (${(IMPORT_COST_PCT_DEALER * 100).toFixed(1)}% del dealer)`} value={`USD ${mlResult.import_cost_valor_usd.toFixed(2)}`} />
                       <BreakdownRow label="Costo total USD" value={`USD ${mlResult.costo_total_usd.toFixed(2)}`} bold />
                     </div>
                     <div className="border-t border-border/60 pt-1.5">
-                      <BreakdownRow label={`Margin (${mlResult.margin_applied_pct.toFixed(1)}%)`} value={`USD ${mlResult.costo_con_ganancia_usd.toFixed(2)}`} />
+                      <BreakdownRow label={`Margen (${mlResult.margin_applied_pct.toFixed(1)}%)`} value={`USD ${mlResult.costo_con_ganancia_usd.toFixed(2)}`} />
                       <BreakdownRow label="Conversión ARS" value={`USD × ${dollarValue}`} />
                     </div>
                     <div className="border-t border-border/60 pt-1.5">
                       <BreakdownRow label="Fracción retenida" value={`${(mlResult.retained_fraction * 100).toFixed(2)}%`} />
-                      <BreakdownRow label="IVA débito" value={formatMoney(mlResult.iva_debito_ars, "ARS")} isNegative />
-                      <BreakdownRow label="Comisión ML 21%" value={formatMoney(mlResult.comision_ml_ars, "ARS")} isNegative />
-                      <BreakdownRow label="Percep. s/comisión 3%" value={formatMoney(mlResult.percep_comision_ars, "ARS")} isNegative />
-                      <BreakdownRow label="Percep. IVA 1%" value={formatMoney(mlResult.percep_iva_ars, "ARS")} isNegative />
-                      <BreakdownRow label="IIBB 0.25%" value={formatMoney(mlResult.iibb_ars, "ARS")} isNegative />
+                      <BreakdownRow label="IVA 9%" value={formatMoney(mlResult.iva_neto_ars, "ARS")} isNegative />
+                      <BreakdownRow label="Comisión ML 19%" value={formatMoney(mlResult.comision_ml_ars, "ARS")} isNegative />
+                      <BreakdownRow label="IIBB 2.04%" value={formatMoney(mlResult.iibb_ars, "ARS")} isNegative />
                     </div>
                     <div className="border-t border-border/60 pt-1.5">
                       <BreakdownRow label="Envío ML" value={formatMoney(mlResult.envio_ml_ars, "ARS")} isNegative />

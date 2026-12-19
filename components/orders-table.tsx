@@ -682,7 +682,8 @@ export function OrdersTable({ fromMs: propFromMs, toMs: propToMs }: Props) {
                               order.sale_fee,
                               // Fallback de comisión: 19% antes de ago-2026, 24.2% desde ago-2026
                               cost?.ml_fee_pct ?? (isIvaEra(order.date_created) ? null : 19),
-                              cost?.ml_envio
+                              cost?.ml_envio,
+                              order.date_created
                             ),
                             order.currency_id
                           )}

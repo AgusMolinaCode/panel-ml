@@ -1,9 +1,10 @@
-# Pricing — Panel ML: Fórmulas de Ganancia y Deducciones
+# Pricing — Panel ML: fórmulas de ganancia y deducciones
 
-> Documento de referencia completo de cómo el panel calcula ganancias, costos y deducciones.
-> **Fuente única de verdad en el código:** `lib/pricing.ts`.
+> Documento de referencia de cómo el panel calcula ganancias, costos y deducciones.
+> **Fuente única de verdad en el código:** `lib/pricing.ts` (ganancia) y
+> `lib/price.ts` (precio de publicación).
 >
-> Última actualización: 2026-08-05 (fix `dollar_rate` + derechos 21% s/FOB).
+> Última actualización: **2026-12-19** (envío ML a $10.000; esquema dic-2026).
 
 ---
 
@@ -12,25 +13,29 @@
 | Término | Definición |
 |---|---|
 | **Bruto (P)** | Lo que pagó el comprador (`total_amount` de la orden). Incluye IVA. |
-| **Neto** | `P ÷ 1.21`. Es la base sobre la que se miden la mayoría de las deducciones y el margen. |
-| **IVA Débito** | `P − Neto = P × 0.21/1.21`. Lo cobraste al comprador pero es de AFIP. |
-| **FOB** | Costo del producto en USD (sin IVA de importación — ese IVA computa como Crédito Fiscal). |
+| **Neto** | `P ÷ 1,21` (solo en el esquema ago–nov 2026). Base sobre la que se miden algunas deducciones. |
+| **FOB / costo** | Costo del producto en USD (dealer). Se guarda ya convertido a ARS en `order_costs.cost`. |
+| **Importación** | Costo real de traer la mercadería: `kg × 30 USD × dólar`. |
 | **Ganancia neta** | Lo que queda de bolsillo por orden después de TODAS las deducciones. |
-| **Margen %** | `ganancia ÷ neto × 100`. |
+| **Margen %** | Esquema dic-2026: `ganancia ÷ precio de venta`. Esquema ago–nov: `ganancia ÷ neto`. |
 
 ---
 
-## 2. Eras: corte 1 de agosto 2026
+## 2. Eras: corte por fecha
 
 ```ts
-IVA_ERA_START_MS = new Date(2026, 7, 1)  // 1 ago 2026 00:00 local
-isIvaEra(dateCreatedMs) = dateCreatedMs >= IVA_ERA_START_MS
+IVA_ERA_START_MS  = new Date(2026, 7, 1)    // 1 ago 2026 00:00 local
+DEC_MODEL_START_MS = new Date(2026, 11, 1)  // 1 dic 2026 00:00 local
+
+isIvaEra(ms)    = ms >= IVA_ERA_START_MS
+isDecModelEra(ms) = ms >= DEC_MODEL_START_MS
 ```
 
 | Era | Fórmula | Función |
 |---|---|---|
-| **≥ 1 ago 2026** | Completa con IVA, cuotas, percepciones, derechos y courier | `calculateOrderGain()` |
-| **< 1 ago 2026** | Simple (como se cargaba manual) — NO SE TOCA | `calculateOrderGainLegacy()` |
+| **≥ 1 dic 2026** | Esquema nuevo (importación por kg, IVA 9%, IIBB 2,04%, comisión 19%) | `calculateOrderGainDec()` |
+| **ago–nov 2026** | Fórmula IVA anterior (÷1,21, percepciones, derechos 21%, courier 18/kg, IIBB 0,25%) | `calculateOrderGain()` |
+| **< 1 ago 2026** | Simple, como se cargaba manual — **NO SE TOCA** | `calculateOrderGainLegacy()` |
 
 El selector automático es `gainForOrder(dateCreatedMs, input)`.
 
@@ -40,68 +45,67 @@ El selector automático es `gainForOrder(dateCreatedMs, input)`.
 
 ---
 
-## 3. Fórmula completa (era IVA) — `calculateOrderGain()`
+## 3. Esquema vigente desde dic-2026 — `calculateOrderGainDec()`
 
 ```
-neto        = P ÷ 1.21
-ganancia    = neto
-              − comisión ML
-              − cuotas 6%           (sobre neto)
-              − percepción IVA 1%   (sobre neto)
-              − percepción s/comisión 3% (sobre la comisión)
-              − IIBB 0.25%          (sobre neto)
-              − derechos import 21% (sobre FOB — ver §5)
-              − costo producto (FOB × dólar)
-              − envío ML (ARS fijo)
-              − courier (kg × 18 USD/kg × dólar)
+ganancia = P
+           − comisión ML           (sale_fee API, o ml_fee_pct guardado; fallback 19%)
+           − IIBB 2,04%            (sobre P)
+           − IVA 9%                (sobre P)
+           − importación           (kg × 22 USD + dealer × 14,4%, en pesos)
+           − costo producto        (FOB USD × dollar_rate, ya guardado en ARS)
+           − envío ML              ($10.000 por defecto)
 ```
+
+Sin derechos 21%, sin percepciones, sin courier 18 USD/kg y sin `÷ 1,21`.
 
 ### Constantes (`lib/pricing.ts`)
 
-| Constante | Valor | Se aplica sobre |
+| Constante | Valor | Nota |
 |---|---|---|
-| `IVA_RATE` | 0.21 | separación bruto → neto |
-| `CUOTAS_RATE` | 0.06 | neto |
-| `PERCEPCION_IVA_RATE` | 0.01 | neto |
-| `PERCEPCION_COMISION_RATE` | 0.03 | comisión ML |
-| `IIBB_RATE` | 0.0025 | neto |
-| `DERECHOS_IMPORT_RATE` | 0.21 | **FOB** (costARS) |
-| `COURIER_USD_PER_KG` | 18 USD/kg | peso |
-| `DEFAULT_ML_FEE_PCT` | 24.2% | bruto (fallback de comisión: 20% × 1.21) |
-| `DEFAULT_ML_ENVIO` | $7.000 ARS | fijo (fallback de envío) |
-| `DOLLAR_BLUE_DEFAULT` | $1.650 ARS/USD | fallback de cotización |
+| `IMPORT_COST_PER_KG_USD` | 22 USD/kg | 5 facturas FORCOM: flete 10 + handling 5 + almacenaje ~2,5 + fijos ~4,5 (observado 19,20–25,51) |
+| `IMPORT_COST_PCT_DEALER` | 14,4% | 4,4% real (tasa 3,3% + seguro 1,1%) + 10% de amortización de derechos (≈50% de un arancel del 20%, que a veces se cobra) |
+| `DEC_IIBB_RATE` | 2,04% | Resumen de facturación ML dic-2026 |
+| `DEC_IVA_NETO_RATE` | 9% | Fijo por decisión del dueño |
+| `DEFAULT_ML_ENVIO_DEC` | **$10.000** | Envío ML a cargo del vendedor (decisión 2026-12-19) |
+| `DEFAULT_ML_FEE_PCT` | 19% | Fallback de comisión cuando la API no trae `sale_fee` |
+| `DOLLAR_BLUE_DEFAULT` | $1.650 ARS/USD | Fallback de cotización |
 
-### Comisión ML (resolución)
+Constantes del esquema ago–nov 2026 (histórico, no se tocan):
+`IVA_RATE 0.21`, `PERCEPCION_IVA_RATE 0.01`, `PERCEPCION_COMISION_RATE 0.03`,
+`IIBB_RATE 0.0025`, `DERECHOS_IMPORT_RATE 0.21`, `COURIER_USD_PER_KG 18`,
+`DEFAULT_ML_ENVIO $8.000`.
 
-```
-si order.sale_fee (API) existe  → se usa ese valor real
-si no                           → bruto × (ml_fee_pct guardado ÷ 100)
-si tampoco hay                  → bruto × 24.2%
-```
+### Por qué el IVA es un 9% fijo
 
-### Costo del producto
+El IVA de verdad es **débito de la venta (21/121) menos crédito de importación
+(21% del CIF)**. El crédito depende de cada carga y a veces los repuestos no
+pagan IVA, así que no va en la fórmula. Medido sobre productos del catálogo da
+6,7% (estator Kawasaki) · 8,7% (estator TTR250) · 9,4% (caliper Wolverine) →
+se fijó **9%** como aproximación simple y estable.
 
-Se guarda **ya convertido a ARS** en `order_costs.cost`:
+---
 
-```
-costARS = FOB_USD × dollar_rate
-```
-
-> ⚠️ Es un COSTO, no parte del precio: el precio de venta es solo el ingreso;
-> hay que descontar lo que costó comprar la mercadería.
-
-### Courier
+## 4. Fórmula ago–nov 2026 — `calculateOrderGain()` (histórico, no se toca)
 
 ```
-courierUSD = peso_kg × 18
-courierARS = courierUSD × dollar_rate
+neto     = P ÷ 1.21
+ganancia = neto
+           − comisión ML           (sale_fee API o % fallback)
+           − percepción IVA 1%     (sobre neto)
+           − percepción s/comisión 3%
+           − IIBB 0.25%            (sobre neto)
+           − derechos import 21%   (sobre FOB)
+           − costo producto
+           − envío ML
+           − courier (kg × 18 USD × dólar)
 ```
 
 ---
 
-## 4. Fórmula legacy (pre-agosto) — NO MODIFICAR
+## 5. Fórmula legacy (pre-agosto) — NO MODIFICAR
 
-```ts
+```
 gain = total − saleFee(o 19% del bruto) − envío − IIBB(0.25% del BRUTO) − costo
 ```
 
@@ -109,33 +113,20 @@ Sin IVA, cuotas, percepciones, derechos ni courier.
 
 ---
 
-## 5. Derechos de importación — historial del modelo
-
-| Versión | Cálculo | Estado |
-|---|---|---|
-| Original | 18% del **neto de venta** | ❌ Incorrecto — base equivocada |
-| **Actual (2026-08-05)** | 21% del **FOB** (`costARS × 0.21`) | ✅ Alineado con `price.js` y con la realidad aduanera |
-
-**Por qué:** los derechos aduaneros se calculan sobre el valor FOB/CIF de la mercadería, no sobre el precio de venta. Con el modelo viejo, en una venta de $220.990 (FOB USD 36) se descontaban $32.874 en vez de $12.020 — se comía ~$20.850 de margen ficticio por orden.
-
-El calculador de publicación del panel (`components/price-calculator.tsx`) ya usaba 21% s/FOB; ahora ambos lados (poner precio / medir ganancia) usan el mismo modelo.
-
----
-
 ## 6. Cotización del dólar — `dollar_rate` persistido
 
-**Problema resuelto (2026-08-05):** el modal calculaba con el dólar cargado (ej. 1.590) pero al guardar no se persistía la ganancia ni el dólar; la tabla recalculaba con el fallback 1.650 → diferencias (ej. $7.439 vs $6.899, exactamente el delta del courier: 9 USD × 60 = $540).
+**Problema resuelto (2026-08-05):** el modal calculaba con el dólar cargado pero
+no lo persistía; la tabla recalculaba con el fallback 1.650 → diferencias.
 
-**Solución:** columna `order_costs.dollar_rate REAL` (migración automática `ALTER TABLE` en `lib/db/index.ts`).
+**Solución:** columna `order_costs.dollar_rate REAL` (migración automática
+`ALTER TABLE` en `lib/db/index.ts`).
 
 | Flujo | Comportamiento |
 |---|---|
-| Modal abre orden sin costo | Dólar = blue API (`dolarapi.com/v1/dolares/blue`, `venta + 50`), fallback 1.650 |
+| Modal abre orden sin costo | Dólar = blue API (`dolarapi.com/v1/dolares/cripto`), fallback 1.650 |
 | Modal abre orden guardada | Dólar = `dollar_rate` guardado (reabre con los mismos números) |
 | Modal guarda | Persiste `dollar_rate` junto al resto |
-| Tabla / grilla / `getMonthlyGains` | Recalculan con `dollarRate: cost.dollar_rate`; `NULL` (registros viejos) → fallback 1.650 |
-
-> ⚠️ Órdenes guardadas antes del fix: abrir y apretar **Guardar** una vez para persistir el dólar.
+| Tabla / grilla / `getMonthlyGains` | Recalculan con `dollarRate: cost.dollar_rate`; `NULL` → fallback 1.650 |
 
 ---
 
@@ -144,10 +135,11 @@ El calculador de publicación del panel (`components/price-calculator.tsx`) ya u
 Lo que liquida Mercado Libre (columna "NETO ML" de la tabla):
 
 ```
-NETO ML = total − comisión − envío ML − IIBB(0.25% del neto)
+NETO ML = total − comisión − envío ML − IIBB
 ```
 
-Fallback de comisión en la tabla: 19% pre-agosto, 24.2% era IVA.
+El IIBB depende de la era: 2,04% del bruto desde dic-2026; 0,25% del neto en
+ago–nov 2026. `calcMlNeto` y `calcIibb` reciben `dateCreatedMs` para el corte.
 
 ---
 
@@ -159,31 +151,35 @@ Fallback de comisión en la tabla: 19% pre-agosto, 24.2% era IVA.
 | Costo manual (`manual`) | Costo en USD directo | `manual_cost_input`, `gain = null` |
 | Ganancia manual (`manualGain`) | Ganancia final en ARS | `gain = valor` → **prioriza siempre** |
 
-Al guardar también se persisten: `ml_fee_pct`, `ml_envio`, `weight_kg`, `iibb` (`calcIibb(total)`), `ml_neto` (`calcMlNeto`), `dollar_rate`.
+Al guardar también se persisten: `ml_fee_pct`, `ml_envio`, `weight_kg`, `iibb`
+(`calcIibb(total, date)`), `ml_neto` (`calcMlNeto(..., date)`), `dollar_rate`.
+
+El modal muestra un desglose distinto según la era:
+- **dic-2026**: precio de venta → comisión 19% → IIBB 2,04% → IVA 9% →
+  importación (30 USD/kg) → costo → envío → ganancia / margen (badge
+  "Esquema dic-2026").
+- **ago–nov 2026**: precio neto (÷1,21) → IVA débito → percepciones → IIBB
+  0,25% → derechos 21% s/FOB → costo → envío → courier.
 
 ---
 
-## 9. Ejemplo verificado — Orden #2000017745877978 (2026-08-04)
+## 9. Ejemplo verificado — orden #2000020218126278 (14-dic-2026)
 
-Input: P = $220.990 · FOB USD 36 · 0.5 kg · dólar 1.590 · fee 22.2% · envío $7.000
+P = $121.690 · FOB USD 11 (costo $19.340,09) · 0,1 kg · dólar 1.758,19 · fee 19% · envío $10.000
 
 | Línea | Cálculo | Valor |
 |---|---|---|
-| Neto | 220.990 ÷ 1.21 | $182.636,36 |
-| IVA Débito | 220.990 − 182.636,36 | $38.353,64 |
-| Comisión ML | 220.990 × 0,222 | −$49.059,78 |
-| Cuotas 6% | 182.636,36 × 0,06 | −$10.958,18 |
-| Percepción IVA 1% | 182.636,36 × 0,01 | −$1.826,36 |
-| Percepción s/comisión 3% | 49.059,78 × 0,03 | −$1.471,79 |
-| IIBB 0,25% | 182.636,36 × 0,0025 | −$456,59 |
-| Derechos 21% s/FOB | (36 × 1.590) × 0,21 | −$12.020,40 |
-| Costo producto | 36 × 1.590 | −$57.240,00 |
-| Envío ML | fijo | −$7.000,00 |
-| Courier | 0,5 kg × 18 USD × 1.590 | −$14.310,00 |
-| **Ganancia neta** | | **$28.293,26** |
-| **Margen** | 28.293,26 ÷ 182.636,36 | **15,5%** |
+| Comisión ML | 121.690 × 0,19 | −$23.121,10 |
+| IIBB 2,04% | 121.690 × 0,0204 | −$2.482,48 |
+| IVA 9% | 121.690 × 0,09 | −$10.952,10 |
+| Importación | 0,1 kg × 30 × 1.758,19 | −$5.274,57 |
+| Costo producto | 11 × 1.758,19 | −$19.340,09 |
+| Envío ML | fijo | −$10.000,00 |
+| **Ganancia neta** | | **$50.519,66** |
+| **Margen** | 50.519,66 ÷ 121.690 | **41,5%** |
 
-> Con el modelo viejo de derechos (18% s/neto = −$32.874,55) la misma orden daba $7.439,11 (4,1%) — de ahí la sensación de "no deja ganancia".
+> Con el modelo ago–nov la misma orden daba $40.932,14 (subestimaba: descontaba
+> el IVA débito completo, percepciones, derechos 21% y courier 18/kg).
 
 ---
 
@@ -191,62 +187,43 @@ Input: P = $220.990 · FOB USD 36 · 0.5 kg · dólar 1.590 · fee 22.2% · env�
 
 | Archivo | Uso |
 |---|---|
-| `lib/pricing.ts` | **Fuente única de verdad** — no duplicar lógica fuera de acá |
+| `lib/pricing.ts` | **Fuente única de verdad** de la ganancia — no duplicar lógica fuera de acá |
+| `lib/price.ts` | Precio de publicación (lado inverso, alineado con `price.js` del bot) |
 | `components/order-detail-modal.tsx` | Breakdown en vivo + guardado de costos |
 | `components/orders-table.tsx` | Columna Ganancia y NETO ML |
 | `components/monthly-gains-grid.tsx` | Ganancias agregadas por mes (cliente) |
 | `lib/db/queries.ts` → `getMonthlyGains()` | Ganancias por mes (servidor) |
-| `components/price-calculator.tsx` | Calculadora de precio de publicación (lado inverso) |
+| `components/price-calculator.tsx` | Calculadora de precio de publicación |
 | `app/api/orders/[id]/cost/route.ts` | GET/POST/DELETE de costos por orden |
+| `scripts/update-dec-2026-envio.ts` | Migración de envío ML a $10.000 en diciembre 2026 |
 
 ---
 
 ## 11. Relación con la fórmula de publicación (`lib/price.ts`)
 
-El pricing de publicación y el panel deben modelar la MISMA realidad. A partir de agosto 2026 ambos lados están alineados:
+Publicar y medir deben modelar la MISMA realidad. Desde dic-2026:
 
-| Concepto | Publicación (`lib/price.ts`) | Medición (`lib/pricing.ts`) |
+| Concepto | Publicación (`lib/price.ts`) | Medición dic-2026 (`lib/pricing.ts`) |
 |---|---|---|
-| Derechos | 21% s/FOB ✅ | 21% s/FOB ✅ |
-| Comisión ML | 24.2% como fracción del bruto | sale_fee real o 24.2% fallback |
-| IVA débito | ÷ 1.21 (fracción 17.36%) | ÷ 1.21 |
-| Cuotas 6% | ✅ descuenta sobre neto real | ✅ descuenta sobre neto |
-| Percepción IVA 1% | ✅ descuenta sobre neto real | ✅ descuenta sobre neto |
-| Percepción s/comisión 3% | ✅ descuenta sobre comisión | ✅ descuenta sobre comisión |
-| IIBB 0.25% | ✅ descuenta sobre neto real | ✅ descuenta sobre neto |
-| Envío ML $7.000 | ✅ gross-up x comisión y suma al final | ✅ descuenta del neto ML |
-| Flete/courier | $18/kg (con surcharge 0.2/0.6 kg) | $18/kg (peso cargado) |
-| Handling $7 | **No resta** (profit puro) | no se descuenta (queda en ganancia) |
-
-### Funciones de `lib/price.ts`
-
-| Función | Descripción |
-|---|---|
-| `calculateMLPrice(dealer, weightLbs, dollarRate)` | Precio ML sin redondeo |
-| `priceWithMLMonthlyFee(dealer, weightLbs, dollarRate)` | Precio ML con redondeo psicológico |
-| `breakdownMLPrice(dealer, weightLbs, dollarRate)` | Breakdown sin redondeo |
-| `breakdownMLMonthlyFee(dealer, weightLbs, dollarRate)` | Breakdown con redondeo |
-| `getMarginByPrice(dealerPrice)` | Margen aplicado según tier |
-| `getCalculatedWeightKg(weightLbs)` | Peso + surcharge de empaque |
+| Importación | kg × 22 + dealer × 14,4% | kg × 22 + dealer × 14,4% (en pesos) |
+| Comisión ML | 19% del precio | sale_fee real o 19% fallback |
+| IIBB | 2,04% del precio | 2,04% del bruto |
+| IVA | 9% del precio (fijo) | 9% del bruto (fijo) |
+| Envío ML | $10.000 (suma antes de dividir) | $10.000 (resta del neto) |
+| Margen | 19,98% sobre el costo | se mide, no se impone |
+| Redondeo | múltiplo de 100 + 990 | — |
 
 ### Fórmula de publicación
 
 ```
-costo_total_usd     = dealer + dealer × 0.21 + peso_total × 18
-costo_con_ganancia  = costo_total × (1 + margin_tier)
+costo_total_usd     = dealer + kg × 22 + dealer × 0.144
+costo_con_ganancia  = costo_total_usd × (1 + 0.17 × 1.175)
 
-iva_fraccion        = 0.21 / 1.21
-comision_fraccion   = 0.20 × 1.21
-base_neto_real      = 1 − iva_fraccion − comision_fraccion
-gastos_neto_frac    = (0.06 + 0.01 + 0.0025) × base_neto_real
-percep_comision_frac= 0.03 × comision_fraccion
-retained            = 1 − iva_fraccion − comision_fraccion − gastos_neto_frac − percep_comision_frac
+retained            = 1 − 0.19 − 0.0204 − 0.09 = 0.6996
 
-precio_base_ars     = (costo_con_ganancia × dólar) / retained
-envio_grossup_ars   = 7000 / (1 − comision_fraccion)
-precio_final_ars    = ceil((precio_base + envio_grossup + 10) / 5000) × 5000 − 10
+precio_base_ars     = (costo_con_ganancia × dólar + 10.000) / retained
+precio_final_ars    = ceil(precio_base_ars / 100) × 100 + 990
 ```
 
-> **Nota sobre redondeo:** la fórmula escrita en el prompt original (`ceil(x/5000)*5000 + 990`) no coincide con los ejemplos ni con el precio real del panel ($224.990 para x ≈ $220.631). La fórmula correcta es `ceil((x + 10) / 5000) × 5000 − 10`, que produce: $125.000 → $129.990, $199.000 → $199.990, $220.631 → $224.990.
-
-> **Nota:** el handling $7 USD no se descuenta del precio de publicación ML porque se considera profit puro. La calculadora del panel (`components/price-calculator.tsx`) sigue incluyéndolo como costo nominal en el canal WhatsApp, donde no hay comisiones de ML.
+> El envío NO va dentro de `retained`: se suma antes de dividir, así el precio
+> final cubre el envío y el margen queda intacto.

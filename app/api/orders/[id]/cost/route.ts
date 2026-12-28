@@ -2,13 +2,16 @@ import { NextRequest, NextResponse } from "next/server";
 import { deleteOrderCost, getOrderCost, upsertOrderCost } from "@/lib/db";
 import { NotAuthenticatedError } from "@/lib/ml/auth";
 import { DEFAULT_ML_FEE_PCT } from "@/lib/pricing";
+import { resolveSaleWeightKg } from "@/lib/sale-weight";
 
 interface RouteParams {
   params: Promise<{ id: string }>;
 }
 
 /**
- * GET /api/orders/[id]/cost → returns the cost entry for an order, or null.
+ * GET /api/orders/[id]/cost → cost entry for an order (or null) + the sale
+ * weight (kg) used to preload the modal's weight input when there is no
+ * saved cost yet. Best-effort: a weight lookup failure never breaks the GET.
  */
 export async function GET(_req: NextRequest, { params }: RouteParams): Promise<NextResponse> {
   try {
@@ -18,7 +21,16 @@ export async function GET(_req: NextRequest, { params }: RouteParams): Promise<N
       return NextResponse.json({ error: "Invalid order id" }, { status: 400 });
     }
     const cost = await getOrderCost(orderId);
-    return NextResponse.json({ cost });
+    let saleWeightKg: number | null = null;
+    let saleWeightSource: "shipment" | "items" | null = null;
+    try {
+      const saleWeight = await resolveSaleWeightKg(orderId);
+      saleWeightKg = saleWeight?.weightKg ?? null;
+      saleWeightSource = saleWeight?.source ?? null;
+    } catch (err) {
+      console.error("[cost] sale weight lookup failed:", err);
+    }
+    return NextResponse.json({ cost, saleWeightKg, saleWeightSource });
   } catch (err) {
     if (err instanceof NotAuthenticatedError) {
       return NextResponse.json({ error: err.message }, { status: 401 });

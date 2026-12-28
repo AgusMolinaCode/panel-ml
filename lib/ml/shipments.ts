@@ -1,4 +1,4 @@
-import { upsertShipment } from "../db";
+import { markShipmentDetailSynced, upsertShipment } from "../db";
 import type { Shipment } from "../db/types";
 import { mlGet, MercadoLibreApiError } from "./client";
 
@@ -22,7 +22,7 @@ import { mlGet, MercadoLibreApiError } from "./client";
  * - date_created, date_first_printed, date_delivered (ISO datetime)
  */
 
-interface MlShipmentResponse {
+export interface MlShipmentResponse {
   id: number;
   order_id?: number;
   status: string;
@@ -58,7 +58,12 @@ function parseDate(iso: string | undefined): number | null {
   return Number.isNaN(ms) ? null : ms;
 }
 
-function mapShipment(raw: MlShipmentResponse, orderId: number): Omit<Shipment, "synced_at"> {
+/**
+ * Mapea la respuesta de /shipments/{id} (o de /orders/{id}/shipments, que
+ * devuelve el mismo objeto) al modelo local. Marca el detalle como completo
+ * (detail_synced = 1): incluye shipping_items, donde viene el peso del paquete.
+ */
+export function mapShipment(raw: MlShipmentResponse, orderId: number): Omit<Shipment, "synced_at"> {
   return {
     id: raw.id,
     order_id: orderId,
@@ -78,6 +83,7 @@ function mapShipment(raw: MlShipmentResponse, orderId: number): Omit<Shipment, "
     date_created: parseDate(raw.date_created),
     date_first_printed: parseDate(raw.date_first_printed),
     date_delivered: parseDate(raw.date_delivered),
+    detail_synced: 1,
   };
 }
 
@@ -86,9 +92,20 @@ function mapShipment(raw: MlShipmentResponse, orderId: number): Omit<Shipment, "
  * and return the number of shipments processed.
  */
 export async function syncShipmentsForOrder(orderId: number): Promise<number> {
-  const list = await mlGet<Array<{ id: number }> | MlShipmentResponse>(
-    `/orders/${orderId}/shipments`
-  );
+  let list: Array<{ id: number }> | MlShipmentResponse;
+  try {
+    list = await mlGet<Array<{ id: number }> | MlShipmentResponse>(
+      `/orders/${orderId}/shipments`
+    );
+  } catch (err) {
+    // 404 = la orden no tiene envío en ML: nada más que traer. Se marca el
+    // detalle como sincronizado para que el backfill no la reintente siempre.
+    if (err instanceof MercadoLibreApiError && err.status === 404) {
+      await markShipmentDetailSynced(orderId);
+      return 0;
+    }
+    throw err;
+  }
 
   // Endpoint can return either a list of IDs or a single object — handle both.
   const refs: Array<{ id: number }> = Array.isArray(list)

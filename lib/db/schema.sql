@@ -74,12 +74,24 @@ CREATE TABLE IF NOT EXISTS shipments (
   date_first_printed INTEGER,
   date_delivered INTEGER,
   raw_json TEXT NOT NULL DEFAULT '{}',
+  -- 1 = el detalle completo (shipping_items, logistic_type, etc.) se trajo de ML.
+  -- 0 = fila liviana / placeholder (solo status + tracking): pendiente de backfill.
+  detail_synced INTEGER NOT NULL DEFAULT 0,
   synced_at INTEGER NOT NULL DEFAULT (unixepoch() * 1000)
 );
 
 CREATE INDEX IF NOT EXISTS idx_shipments_order ON shipments(order_id);
 CREATE INDEX IF NOT EXISTS idx_shipments_status ON shipments(status);
 CREATE INDEX IF NOT EXISTS idx_shipments_handling_limit ON shipments(handling_limit);
+
+-- Cache de peso por item (atributo SELLER_PACKAGE_WEIGHT de ML) para precargar
+-- el kg del producto en el modal sin pegarle a la API en cada apertura.
+-- weight_kg NULL = consultado y el item no tiene peso declarado.
+CREATE TABLE IF NOT EXISTS item_weights (
+  item_id TEXT PRIMARY KEY,
+  weight_kg REAL,
+  synced_at INTEGER NOT NULL DEFAULT (unixepoch() * 1000)
+);
 
 -- Item visits (daily total per item)
 CREATE TABLE IF NOT EXISTS item_visits (

@@ -56,6 +56,9 @@ export function OrderDetailModal({ order, open, onOpenChange }: Props) {
   
   const [mlEnvioInput, setMlEnvioInput] = React.useState(String(DEFAULT_ML_ENVIO));
   const [weightKgInput, setWeightKgInput] = React.useState("0.1");
+  // Peso (kg) que viene de la venta (shipment o item de ML): precarga el input
+  // cuando la orden todavía no tiene costo guardado.
+  const [saleWeightKg, setSaleWeightKg] = React.useState<number | null>(null);
   const [dollarOfficialInput, setDollarOfficialInput] = React.useState(String(DOLLAR_BLUE_DEFAULT));
   const [gainInput, setGainInput] = React.useState("");
   const [manualCostInput, setManualCostInput] = React.useState("");
@@ -102,6 +105,7 @@ export function OrderDetailModal({ order, open, onOpenChange }: Props) {
       setManualCostInput("");
       setCostInput("0");
       setCostMode(null);
+      setSaleWeightKg(null);
       return;
     }
     let cancelled = false;
@@ -115,12 +119,16 @@ export function OrderDetailModal({ order, open, onOpenChange }: Props) {
         // breakdown reabre con exactamente los mismos números con que se guardó.
         const liveDollar = await fetchDollarRate();
         const res = await fetch(`/api/orders/${order.id}/cost`);
-        const data = (await res.json()) as { cost: OrderCost | null };
+        const data = (await res.json()) as {
+          cost: OrderCost | null;
+          saleWeightKg?: number | null;
+        };
         if (cancelled) return;
         const dollar = data.cost?.dollar_rate != null && data.cost.dollar_rate > 0
           ? data.cost.dollar_rate
           : liveDollar;
         setCostData(data.cost);
+        setSaleWeightKg(data.saleWeightKg ?? null);
         setDollarOfficialInput(String(dollar));
         setCostInput(data.cost ? String(data.cost.cost / dollar) : "0");
         setFeeInput(data.cost ? String(data.cost.ml_fee_pct) : String(DEFAULT_ML_FEE_PCT));
@@ -130,7 +138,14 @@ export function OrderDetailModal({ order, open, onOpenChange }: Props) {
             ? String(data.cost.ml_envio)
             : String(modernEra ? DEFAULT_ML_ENVIO_DEC : DEFAULT_ML_ENVIO)
         );
-        setWeightKgInput(data.cost?.weight_kg != null ? String(data.cost.weight_kg) : "0.1");
+        // Peso guardado > peso de la venta (precargado) > 0.1 por defecto.
+        setWeightKgInput(
+          data.cost?.weight_kg != null
+            ? String(data.cost.weight_kg)
+            : data.saleWeightKg != null
+            ? String(data.saleWeightKg)
+            : "0.1"
+        );
         setManualCostInput(data.cost?.manual_cost_input ?? "");
         if ((data.cost?.manual_cost_input ?? "") !== "") {
           setCostMode("manual");
@@ -315,7 +330,7 @@ export function OrderDetailModal({ order, open, onOpenChange }: Props) {
             : DEFAULT_ML_ENVIO
         )
       );
-      setWeightKgInput("0.1");
+      setWeightKgInput(saleWeightKg != null ? String(saleWeightKg) : "0.1");
       setGainInput("");
       setManualCostInput("");
       setCostMode(null);
@@ -448,7 +463,11 @@ export function OrderDetailModal({ order, open, onOpenChange }: Props) {
                 onChange={setWeightKgInput}
                 placeholder="0"
                 suffix="kg"
-                hint={weightHint}
+                hint={
+                  costData?.weight_kg == null && saleWeightKg != null
+                    ? `Precargado de la venta · ${weightHint}`
+                    : weightHint
+                }
               />
               <NumberField
                 label="Precio del Dólar (ARS)"

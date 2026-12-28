@@ -57,6 +57,17 @@ function runMigrations(db: Database.Database): void {
   addCostCol("row_color", "TEXT");
   addCostCol("manual_cost_input", "TEXT");
   addCostCol("manual_cost_currency", "TEXT");
+
+  // shipments.detail_synced: las filas que ya tienen shipping_items se marcan
+  // como sincronizadas; las livianas/placeholder quedan en 0 para el backfill.
+  const shipCols = db.prepare("PRAGMA table_info(shipments)").all() as Array<{ name: string }>;
+  if (!shipCols.some((x) => x.name === "detail_synced")) {
+    db.exec("ALTER TABLE shipments ADD COLUMN detail_synced INTEGER NOT NULL DEFAULT 0");
+    db.exec(
+      `UPDATE shipments SET detail_synced = 1
+        WHERE shipping_items_json IS NOT NULL AND shipping_items_json NOT IN ('null','[]')`
+    );
+  }
 }
 
 export function getDb(): Database.Database {
@@ -458,6 +469,7 @@ interface RawShipmentRow {
   date_created: number | null;
   date_first_printed: number | null;
   date_delivered: number | null;
+  detail_synced: number | null;
   raw_json: string;
   synced_at: number;
 }
@@ -482,6 +494,7 @@ function rowToShipment(row: RawShipmentRow): import("./types").Shipment {
     date_created: row.date_created,
     date_first_printed: row.date_first_printed,
     date_delivered: row.date_delivered,
+    detail_synced: row.detail_synced ?? 0,
     synced_at: row.synced_at,
   };
 }
@@ -492,11 +505,11 @@ export async function upsertShipment(s: Omit<import("./types").Shipment, "synced
       `INSERT INTO shipments (
         id, order_id, status, substatus, logistic_type, mode, tracking_number, tracking_method,
         carrier, cost, cost_currency, receiver_address_json, shipping_items_json, shipping_option_json,
-        handling_limit, date_created, date_first_printed, date_delivered, raw_json, synced_at
+        handling_limit, date_created, date_first_printed, date_delivered, detail_synced, raw_json, synced_at
       ) VALUES (
         @id, @order_id, @status, @substatus, @logistic_type, @mode, @tracking_number, @tracking_method,
         @carrier, @cost, @cost_currency, @receiver_address_json, @shipping_items_json, @shipping_option_json,
-        @handling_limit, @date_created, @date_first_printed, @date_delivered, @raw_json, @synced_at
+        @handling_limit, @date_created, @date_first_printed, @date_delivered, @detail_synced, @raw_json, @synced_at
       )
       ON CONFLICT(id) DO UPDATE SET
         order_id = excluded.order_id, status = excluded.status, substatus = excluded.substatus,
@@ -506,7 +519,7 @@ export async function upsertShipment(s: Omit<import("./types").Shipment, "synced
         shipping_items_json = excluded.shipping_items_json, shipping_option_json = excluded.shipping_option_json,
         handling_limit = excluded.handling_limit, date_created = excluded.date_created,
         date_first_printed = excluded.date_first_printed, date_delivered = excluded.date_delivered,
-        raw_json = excluded.raw_json, synced_at = excluded.synced_at`
+        detail_synced = excluded.detail_synced, raw_json = excluded.raw_json, synced_at = excluded.synced_at`
     )
     .run({
       id: s.id,
@@ -527,6 +540,7 @@ export async function upsertShipment(s: Omit<import("./types").Shipment, "synced
       date_created: s.date_created,
       date_first_printed: s.date_first_printed,
       date_delivered: s.date_delivered,
+      detail_synced: s.detail_synced ?? 1,
       raw_json: JSON.stringify(s),
       synced_at: Date.now(),
     });
@@ -535,6 +549,30 @@ export async function upsertShipment(s: Omit<import("./types").Shipment, "synced
 export async function getShipmentById(id: number): Promise<import("./types").Shipment | null> {
   const row = getDb().prepare("SELECT * FROM shipments WHERE id = ?").get(id) as RawShipmentRow | undefined;
   return row ? rowToShipment(row) : null;
+}
+
+export async function getShipmentByOrderId(orderId: number): Promise<import("./types").Shipment | null> {
+  const row = getDb()
+    .prepare("SELECT * FROM shipments WHERE order_id = ? ORDER BY id DESC LIMIT 1")
+    .get(orderId) as RawShipmentRow | undefined;
+  return row ? rowToShipment(row) : null;
+}
+
+/** Filas de envío con detalle incompleto (placeholder sin shipping_items). */
+export async function getShipmentIdsPendingDetail(limit = 100): Promise<Array<{ id: number; order_id: number }>> {
+  return getDb()
+    .prepare("SELECT id, order_id FROM shipments WHERE detail_synced = 0 ORDER BY id DESC LIMIT ?")
+    .all(limit) as Array<{ id: number; order_id: number }>;
+}
+
+/**
+ * Marca como sincronizado el detalle de los envíos de una orden (p. ej. cuando
+ * ML responde 404: la orden no tiene envío y no hay nada más que traer).
+ */
+export async function markShipmentDetailSynced(orderId: number): Promise<void> {
+  getDb()
+    .prepare("UPDATE shipments SET detail_synced = 1, synced_at = ? WHERE order_id = ?")
+    .run(Date.now(), orderId);
 }
 
 export async function getShipmentsBulk(
@@ -657,17 +695,54 @@ export async function getOrdersForIvaSummary(fromMs: number, toMs: number): Prom
     .all(fromMs, toMs) as IvaOrderRow[];
 }
 
-/** Órdenes revenue sin envío registrado (para syncShipmentsForPaidOrders). */
+/**
+ * Órdenes revenue cuya información de envío está incompleta (para
+ * syncShipmentsForPaidOrders): sin fila de shipment, o con una fila liviana
+ * (detail_synced = 0, sin shipping_items) que quedó pendiente de backfill.
+ */
 export async function getPaidOrderIdsWithoutShipments(limit: number): Promise<number[]> {
   const rows = getDb()
     .prepare(
       `SELECT o.id FROM orders o
+       LEFT JOIN shipments s ON s.order_id = o.id
        WHERE o.status IN ('paid','confirmed','partially_paid')
-         AND NOT EXISTS (SELECT 1 FROM shipments s WHERE s.order_id = o.id)
+         AND (s.id IS NULL OR s.detail_synced = 0)
+       ORDER BY o.date_created DESC
        LIMIT ?`
     )
     .all(limit) as Array<{ id: number }>;
   return rows.map((r) => r.id);
+}
+
+// ---------- Item weights cache (SELLER_PACKAGE_WEIGHT de ML) ----------
+
+/** Pesos cacheados por item. La presencia de la clave indica que ya se consultó. */
+export async function getItemWeightsCache(ids: string[]): Promise<Map<string, number | null>> {
+  const result = new Map<string, number | null>();
+  if (ids.length === 0) return result;
+  const db = getDb();
+  for (const part of chunk(ids, 500)) {
+    const placeholders = part.map(() => "?").join(", ");
+    const rows = db
+      .prepare(`SELECT item_id, weight_kg FROM item_weights WHERE item_id IN (${placeholders})`)
+      .all(...part) as Array<{ item_id: string; weight_kg: number | null }>;
+    for (const r of rows) result.set(r.item_id, r.weight_kg);
+  }
+  return result;
+}
+
+export async function upsertItemWeights(entries: Array<{ itemId: string; weightKg: number | null }>): Promise<void> {
+  if (entries.length === 0) return;
+  const db = getDb();
+  const stmt = db.prepare(
+    `INSERT INTO item_weights (item_id, weight_kg, synced_at) VALUES (?, ?, ?)
+     ON CONFLICT(item_id) DO UPDATE SET weight_kg = excluded.weight_kg, synced_at = excluded.synced_at`
+  );
+  const now = Date.now();
+  const tx = db.transaction((list: Array<{ itemId: string; weightKg: number | null }>) => {
+    for (const e of list) stmt.run(e.itemId, e.weightKg, now);
+  });
+  tx(entries);
 }
 
 // ---------- Visits ----------

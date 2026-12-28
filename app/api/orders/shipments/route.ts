@@ -2,28 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { mlGet, MercadoLibreApiError } from "@/lib/ml/client";
 import { NotAuthenticatedError } from "@/lib/ml/auth";
 import { getShipmentsBulk, upsertShipment } from "@/lib/db";
-
-interface MlShipmentResponse {
-  id: number;
-  order_id?: number;
-  status: string;
-  substatus?: string;
-  tracking_number?: string;
-  logistic_type?: string;
-  mode?: string;
-  shipping_option?: {
-    cost?: number;
-    currency_id?: string;
-    list_base_cost?: number;
-    handling_limit?: string;
-    delivery_promise?: { date?: string };
-  };
-  receiver_address?: Record<string, unknown>;
-  shipping_items?: Array<Record<string, unknown>>;
-  date_created?: string;
-  date_first_printed?: string;
-  date_delivered?: string;
-}
+import { mapShipment, type MlShipmentResponse } from "@/lib/ml/shipments";
 
 const SENT_STATUSES = ["delivered", "shipped", "ready_to_ship"];
 const PENDING_STATUSES = ["pending", "handling", "cancelled", "not_delivered"];
@@ -78,39 +57,28 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
           continue;
         }
         const ref = refs[0];
-        let status: string;
-        let tracking_number: string | null = null;
-        if (typeof ref === "object" && "status" in ref) {
-          status = (ref as MlShipmentResponse).status;
-          tracking_number = (ref as MlShipmentResponse).tracking_number ?? null;
-        } else {
-          const detail = await mlGet<MlShipmentResponse>(`/shipments/${(ref as { id: number }).id}`);
-          status = detail.status;
-          tracking_number = detail.tracking_number ?? null;
+        const refId =
+          typeof ref === "object" && "id" in ref ? (ref as { id?: number }).id : undefined;
+        // /orders/{id}/shipments devuelve el objeto completo del envío (incluye
+        // shipping_items con el peso del paquete). Si viniera sólo { id }, se
+        // pide el detalle a /shipments/{id}. Se guarda completo (detail_synced=1)
+        // para no dejar la fila liviana sin shipping_items.
+        const detail: MlShipmentResponse | null =
+          typeof ref === "object" && "status" in ref
+            ? (ref as MlShipmentResponse)
+            : refId
+            ? await mlGet<MlShipmentResponse>(`/shipments/${refId}`)
+            : null;
+        if (!detail) {
+          result[orderId] = null;
+          continue;
         }
+        const status = detail.status;
+        const tracking_number = detail.tracking_number ?? null;
         result[orderId] = { status, tracking_number };
 
-        if (SENT_STATUSES.includes(status)) {
-          await upsertShipment({
-            id: (ref as { id: number }).id,
-            order_id: orderId,
-            status,
-            substatus: null,
-            logistic_type: null,
-            mode: null,
-            tracking_number,
-            tracking_method: null,
-            carrier: null,
-            cost: null,
-            cost_currency: null,
-            receiver_address: null,
-            shipping_items: null,
-            shipping_option: null,
-            handling_limit: null,
-            date_created: null,
-            date_first_printed: null,
-            date_delivered: null,
-          });
+        if (SENT_STATUSES.includes(status) && typeof detail.id === "number") {
+          await upsertShipment(mapShipment(detail, orderId));
         }
       } catch (err) {
         if (err instanceof NotAuthenticatedError) {

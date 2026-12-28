@@ -107,6 +107,8 @@ export interface Shipment {
   date_created: number | null;
   date_first_printed: number | null;
   date_delivered: number | null;
+  /** 1 = detalle completo traído de ML (shipping_items, logistic_type…); 0 = fila liviana */
+  detail_synced?: number;
   synced_at: number;
 }
 

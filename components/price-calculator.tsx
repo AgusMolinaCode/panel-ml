@@ -7,8 +7,6 @@ import { Input } from "./ui/input";
 import { formatMoney } from "@/lib/format";
 import {
   breakdownMLMonthlyFee,
-  IMPORT_COST_PCT_DEALER,
-  IMPORT_COST_PER_KG_USD,
   LBS_TO_KG,
   type MLPriceBreakdown,
 } from "@/lib/price";
@@ -332,9 +330,15 @@ export function PriceCalculator() {
                   <div className="space-y-1.5 text-xs">
                     <BreakdownRow label="Precio dealer" value={`USD ${mlResult.dealer_price_usd.toFixed(2)}`} />
                     <BreakdownRow label="Peso usado" value={`${mlResult.weight_kg.toFixed(2)} kg`} />
+                    <BreakdownRow
+                      label="Modelo de importación"
+                      value={mlResult.modelo_importacion === "courier37" ? "Courier 37 USD/kg" : "Forcom 22 USD/kg"}
+                    />
                     <div className="border-t border-border/60 pt-1.5 mt-1.5">
-                      <BreakdownRow label={`Importación peso (${mlResult.weight_kg.toFixed(2)}kg × USD ${IMPORT_COST_PER_KG_USD})`} value={`USD ${mlResult.import_cost_peso_usd.toFixed(2)}`} />
-                      <BreakdownRow label={`Importación valor (${(IMPORT_COST_PCT_DEALER * 100).toFixed(1)}% del dealer)`} value={`USD ${mlResult.import_cost_valor_usd.toFixed(2)}`} />
+                      <BreakdownRow label={`Importación peso (${mlResult.weight_kg.toFixed(2)}kg × USD ${mlResult.import_por_kg_usd})`} value={`USD ${mlResult.import_cost_peso_usd.toFixed(2)}`} />
+                      {mlResult.import_pct_dealer > 0 && (
+                        <BreakdownRow label={`Importación valor (${(mlResult.import_pct_dealer * 100).toFixed(1)}% del dealer)`} value={`USD ${mlResult.import_cost_valor_usd.toFixed(2)}`} />
+                      )}
                       <BreakdownRow label="Costo total USD" value={`USD ${mlResult.costo_total_usd.toFixed(2)}`} bold />
                     </div>
                     <div className="border-t border-border/60 pt-1.5">
@@ -343,7 +347,7 @@ export function PriceCalculator() {
                     </div>
                     <div className="border-t border-border/60 pt-1.5">
                       <BreakdownRow label="Fracción retenida" value={`${(mlResult.retained_fraction * 100).toFixed(2)}%`} />
-                      <BreakdownRow label="IVA 9%" value={formatMoney(mlResult.iva_neto_ars, "ARS")} isNegative />
+                      <BreakdownRow label={`IVA ${(mlResult.iva_frac * 100).toFixed(1).replace(".", ",")}%`} value={formatMoney(mlResult.iva_neto_ars, "ARS")} isNegative />
                       <BreakdownRow label="Comisión ML 19%" value={formatMoney(mlResult.comision_ml_ars, "ARS")} isNegative />
                       <BreakdownRow label="IIBB 2.04%" value={formatMoney(mlResult.iibb_ars, "ARS")} isNegative />
                     </div>

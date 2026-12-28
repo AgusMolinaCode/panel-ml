@@ -4,19 +4,29 @@
  * Usado por: order-detail-modal, orders-table, monthly-gains-grid,
  * lib/db/queries (getMonthlyGains) y price-calculator.
  *
- * Hay tres esquemas según la fecha de la orden:
+ * Hay cuatro esquemas según la fecha de la orden:
  *
- * 1) Desde dic-2026 (calculateOrderGainDec) — alineado con price.js del bot:
+ * 1) Desde ene-2027 (calculateOrderGainCourier37) — courier 37 USD/kg:
+ *   ganancia = total
+ *              − comisión ML 19%          (sale_fee API o fallback)
+ *              − IIBB 2,04%               (sobre el precio)
+ *              − IVA 10,5%                (débito 21/121 con beneficio provincial 50%,
+ *                                          sin crédito de importación)
+ *              − importación              (kg × 37 USD × dólar, sin componente por valor)
+ *              − costo producto (ARS, FOB USD × dólar)
+ *              − envío ML (ARS)
+ *
+ * 2) Dic-2026 (calculateOrderGainDec) — modelo forcom22:
  *   ganancia = total
  *              − comisión ML 19%          (cargo por vender 14% + cuotas 5%)
  *              − IIBB 2,04%               (sobre el precio)
  *              − IVA fijo 9%              (sobre el precio; débito − crédito estimado)
- *              − importación              (kg × 30 USD × dólar)
+ *              − importación              (kg × 22 USD + dealer × 14,4%, en pesos)
  *              − costo producto (ARS, FOB USD × dólar)
  *              − envío ML (ARS)
  *   Sin derechos 21%, sin percepciones ni courier 18 USD/kg.
  *
- * 2) Ago–nov 2026 (calculateOrderGain) — modelo IVA anterior:
+ * 3) Ago–nov 2026 (calculateOrderGain) — modelo IVA anterior:
  *   neto_venta   = total / 1.21            (separamos el IVA débito → AFIP)
  *   ganancia     = neto_venta
  *                  − comisión ML           (sale_fee API, o % fallback = 19%)
@@ -28,7 +38,7 @@
  *                  − envío ML (ARS)
  *                  − courier (kg × USD/kg × dólar)
  *
- * 3) Antes de ago-2026 (calculateOrderGainLegacy) — fórmula simple manual.
+ * 4) Antes de ago-2026 (calculateOrderGainLegacy) — fórmula simple manual.
  */
 
 // ─── Constantes ──────────────────────────────────────────────────────────────
@@ -80,15 +90,39 @@ export const DEFAULT_ML_ENVIO_DEC = 10000;
 export const IVA_ERA_START_MS = new Date(2026, 7, 1).getTime(); // 1 ago 2026 00:00 local
 
 /**
- * Corte del esquema nuevo: desde el 1 de diciembre 2026 la ganancia se calcula
- * con importación por kilo (30 USD/kg), IVA fijo 9%, IIBB 2,04% y comisión 19%
- * (calculateOrderGainDec). Agosto–noviembre siguen con la fórmula anterior.
+ * Corte del esquema forcom22: desde el 1 de diciembre 2026 la ganancia se
+ * calcula con importación por kilo (22 USD/kg + 14,4% del dealer), IVA fijo 9%,
+ * IIBB 2,04% y comisión 19% (calculateOrderGainDec). Hasta el 31 de diciembre
+ * 2026 inclusive. Agosto–noviembre siguen con la fórmula anterior.
  */
 export const DEC_MODEL_START_MS = new Date(2026, 11, 1).getTime(); // 1 dic 2026 00:00 local
 
-/** true si la orden usa el esquema nuevo (>= 1 dic 2026) */
+// ─── Esquema desde ene-2027 (courier 37 USD/kg) ─────────────────────────────
+
+/** Courier: 37 USD/kg planos (sin factura FORCOM, sin componente por valor) */
+export const COURIER37_IMPORT_COST_PER_KG_USD = 37;
+
+/** El courier no factura por valor: el 14,4% del dealer NO aplica */
+export const COURIER37_IMPORT_COST_PCT_DEALER = 0;
+
+/** IVA neto: débito 21/121 con beneficio provincial del 50% → 10,5% del precio */
+export const COURIER37_IVA_NETO_RATE = 0.105;
+
+/**
+ * Corte de era: desde el 1 de enero 2027 la ganancia se calcula con el modelo
+ * courier (37 USD/kg), sin crédito de IVA de importación y con el beneficio
+ * provincial del 50% (IVA 10,5%).
+ */
+export const COURIER37_MODEL_START_MS = new Date(2027, 0, 1).getTime(); // 1 ene 2027 00:00 local
+
+/** true si la orden usa el esquema courier 37 (>= 1 ene 2027) */
+export function isCourier37Era(dateCreatedMs: number): boolean {
+  return dateCreatedMs >= COURIER37_MODEL_START_MS;
+}
+
+/** true si la orden usa el esquema forcom22 (1–31 dic 2026) */
 export function isDecModelEra(dateCreatedMs: number): boolean {
-  return dateCreatedMs >= DEC_MODEL_START_MS;
+  return dateCreatedMs >= DEC_MODEL_START_MS && dateCreatedMs < COURIER37_MODEL_START_MS;
 }
 
 /** true si la orden pertenece a la era IVA (>= 1 ago 2026) */
@@ -162,10 +196,10 @@ export function netOfIVA(totalAmount: number): number {
 
 /**
  * IIBB: 0,25% sobre el neto (esquema ago–nov 2026) o 2,04% del precio
- * (esquema dic-2026). Sin fecha se mantiene el cálculo anterior.
+ * (esquema dic-2026 y courier 37). Sin fecha se mantiene el cálculo anterior.
  */
 export function calcIibb(totalAmount: number, dateCreatedMs?: number): number {
-  if (dateCreatedMs != null && isDecModelEra(dateCreatedMs)) {
+  if (dateCreatedMs != null && dateCreatedMs >= DEC_MODEL_START_MS) {
     return totalAmount * DEC_IIBB_RATE;
   }
   return netOfIVA(totalAmount) * IIBB_RATE;
@@ -300,6 +334,64 @@ export function calculateOrderGainDec(input: GainInput): DecGainBreakdown {
   };
 }
 
+// ─── Esquema desde ene-2027 (courier 37 USD/kg) ─────────────────────────────
+
+/** Desglose del esquema courier 37 (vigente desde el 1 de enero 2027) */
+export type Courier37GainBreakdown = DecGainBreakdown;
+
+/**
+ * Ganancia de una orden con el esquema vigente desde el 1 de enero 2027:
+ *   total − comisión ML (19% o sale_fee) − IIBB (2,04%) − IVA (10,5%)
+ *         − importación (kg × 37 USD × dólar, sin componente por valor)
+ *         − costo producto − envío ML
+ *
+ * El courier no factura: no hay crédito de IVA de importación. El IVA del 10,5%
+ * es el débito 21/121 con el beneficio provincial del 50%.
+ */
+export function calculateOrderGainCourier37(input: GainInput): Courier37GainBreakdown {
+  const dollar = input.dollarRate && input.dollarRate > 0 ? input.dollarRate : DOLLAR_BLUE_DEFAULT;
+  const totalAmount = input.totalAmount;
+
+  const mlFeeAmount = resolveMlFee(totalAmount, input.saleFee, input.mlFeePct);
+  const iibb = totalAmount * DEC_IIBB_RATE;
+  const ivaNeto = totalAmount * COURIER37_IVA_NETO_RATE;
+
+  const weightKg = input.weightKg ?? 0;
+  // Importación = peso (37 USD/kg) + valor (0%): el courier cobra por kilo.
+  const importCostPesoUSD = weightKg * COURIER37_IMPORT_COST_PER_KG_USD;
+  const importCostValorUSD = 0;
+  const importCostUSD = importCostPesoUSD + importCostValorUSD;
+  const importCostARS = importCostUSD * dollar;
+
+  const mlEnvio = input.mlEnvio ?? DEFAULT_ML_ENVIO_DEC;
+
+  const gain =
+    totalAmount -
+    mlFeeAmount -
+    iibb -
+    ivaNeto -
+    importCostARS -
+    input.costARS -
+    mlEnvio;
+
+  return {
+    totalAmount,
+    mlFeeAmount,
+    iibb,
+    ivaNeto,
+    importCostUSD,
+    importCostPesoUSD,
+    importCostValorUSD,
+    importCostARS,
+    weightKg,
+    costARS: input.costARS,
+    mlEnvio,
+    dollarRate: dollar,
+    gain,
+    marginPct: totalAmount > 0 ? (gain / totalAmount) * 100 : 0,
+  };
+}
+
 // ─── Fórmula legacy (órdenes anteriores al 1 ago 2026) ───────────────────────
 
 export interface LegacyGainInput {
@@ -329,6 +421,9 @@ export function gainForOrder(
   dateCreatedMs: number,
   input: GainInput
 ): number {
+  if (isCourier37Era(dateCreatedMs)) {
+    return calculateOrderGainCourier37(input).gain;
+  }
   if (isDecModelEra(dateCreatedMs)) {
     return calculateOrderGainDec(input).gain;
   }

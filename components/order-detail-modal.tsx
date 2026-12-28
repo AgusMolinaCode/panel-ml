@@ -23,6 +23,7 @@ import { Table, THead, TBody, TR, TH, TD } from "./ui/table";
 import { formatMoney, formatDateTime, translateStatus, skuForClipboard } from "@/lib/format";
 import type { Order, OrderItem, OrderPayment, OrderShipping, OrderCost } from "@/lib/db/types";
 import {
+  COURIER37_IMPORT_COST_PER_KG_USD,
   COURIER_USD_PER_KG,
   DEFAULT_ML_ENVIO,
   DEFAULT_ML_ENVIO_DEC,
@@ -33,7 +34,9 @@ import {
   calcIibb,
   calcMlNeto,
   calculateOrderGain,
+  calculateOrderGainCourier37,
   calculateOrderGainDec,
+  isCourier37Era,
   isDecModelEra,
 } from "@/lib/pricing";
 import { cn } from "@/lib/utils";
@@ -102,7 +105,7 @@ export function OrderDetailModal({ order, open, onOpenChange }: Props) {
       return;
     }
     let cancelled = false;
-    const decEra = isDecModelEra(order.date_created);
+    const modernEra = isDecModelEra(order.date_created) || isCourier37Era(order.date_created);
     setLoadingCost(true);
     setCostError(null);
     (async () => {
@@ -125,7 +128,7 @@ export function OrderDetailModal({ order, open, onOpenChange }: Props) {
         setMlEnvioInput(
           data.cost?.ml_envio != null
             ? String(data.cost.ml_envio)
-            : String(decEra ? DEFAULT_ML_ENVIO_DEC : DEFAULT_ML_ENVIO)
+            : String(modernEra ? DEFAULT_ML_ENVIO_DEC : DEFAULT_ML_ENVIO)
         );
         setWeightKgInput(data.cost?.weight_kg != null ? String(data.cost.weight_kg) : "0.1");
         setManualCostInput(data.cost?.manual_cost_input ?? "");
@@ -177,6 +180,7 @@ export function OrderDetailModal({ order, open, onOpenChange }: Props) {
   const saleFeeFromApi = order.sale_fee ?? null;
   const totalAmount = order.total_amount;
   const decEra = isDecModelEra(order.date_created);
+  const courierEra = isCourier37Era(order.date_created);
 
   // Costos en ARS
   const productCostARS = costRaw * dollarOfficial;
@@ -194,21 +198,36 @@ export function OrderDetailModal({ order, open, onOpenChange }: Props) {
     dollarRate: dollarOfficial,
   };
 
-  // Desde dic-2026: esquema nuevo (importación por kg, IVA 9%, IIBB 2,04%,
-  // comisión 19%). Ago–nov 2026: modelo IVA anterior (sin cambios).
+  // Desde ene-2027: courier 37 USD/kg (IVA 10,5%, sin componente por valor).
+  // Dic-2026: forcom22 (IVA 9%, kg × 22 + dealer × 14,4%).
+  // Ago–nov 2026: modelo IVA anterior (sin cambios).
+  const courierBreakdown = courierEra ? calculateOrderGainCourier37(gainInputs) : null;
   const decBreakdown = decEra ? calculateOrderGainDec(gainInputs) : null;
-  const legacyBreakdown = decEra ? null : calculateOrderGain(gainInputs);
+  const modernBreakdown = courierBreakdown ?? decBreakdown;
+  const legacyBreakdown =
+    !decEra && !courierEra ? calculateOrderGain(gainInputs) : null;
 
   const gain =
     costMode === "manualGain"
       ? parseFloat(gainInput) || 0
-      : decBreakdown
-      ? decBreakdown.gain
+      : modernBreakdown
+      ? modernBreakdown.gain
       : legacyBreakdown!.gain;
 
-  // Margen: esquema dic-2026 sobre el precio de venta; anterior sobre el neto (÷ 1.21)
-  const marginBase = decBreakdown ? totalAmount : legacyBreakdown?.netSalePrice ?? 0;
+  // Margen: esquemas modernos sobre el precio de venta; anterior sobre el neto (÷ 1.21)
+  const marginBase = modernBreakdown ? totalAmount : legacyBreakdown?.netSalePrice ?? 0;
   const marginPct = marginBase > 0 ? (gain / marginBase) * 100 : 0;
+
+  const importCostHint = courierEra
+    ? `Ingresá el valor dealer/FOB en USD. La importación (${COURIER37_IMPORT_COST_PER_KG_USD} USD/kg) se suma aparte en el cálculo.`
+    : decEra
+    ? `Ingresá el valor dealer/FOB en USD. La importación (${IMPORT_COST_PER_KG_USD} USD/kg) se suma aparte en el cálculo.`
+    : "Ingresá el valor FOB en USD sin IVA (el IVA de importación computa como Crédito Fiscal y no incrementa el costo).";
+  const weightHint = courierEra
+    ? `Importación: ${COURIER37_IMPORT_COST_PER_KG_USD} USD/kg × ${formatMoney(dollarOfficial, "ARS")}/USD = ${formatMoney(COURIER37_IMPORT_COST_PER_KG_USD * dollarOfficial, "ARS")}/kg (sin componente por valor)`
+    : decEra
+    ? `Importación: ${IMPORT_COST_PER_KG_USD} USD/kg × ${formatMoney(dollarOfficial, "ARS")}/USD = ${formatMoney(IMPORT_COST_PER_KG_USD * dollarOfficial, "ARS")}/kg (más ${(IMPORT_COST_PCT_DEALER * 100).toFixed(1)}% del valor del repuesto)`
+    : `${COURIER_USD_PER_KG} USD/kg × ${formatMoney(dollarOfficial, "ARS")}/USD = ${formatMoney(COURIER_USD_PER_KG * dollarOfficial, "ARS")}/kg`;
 
   async function handleSave(): Promise<void> {
     if (!order) return;
@@ -290,7 +309,11 @@ export function OrderDetailModal({ order, open, onOpenChange }: Props) {
       setCostInput("0");
       setFeeInput(String(DEFAULT_ML_FEE_PCT));
       setMlEnvioInput(
-        String(isDecModelEra(order.date_created) ? DEFAULT_ML_ENVIO_DEC : DEFAULT_ML_ENVIO)
+        String(
+          isDecModelEra(order.date_created) || isCourier37Era(order.date_created)
+            ? DEFAULT_ML_ENVIO_DEC
+            : DEFAULT_ML_ENVIO
+        )
       );
       setWeightKgInput("0.1");
       setGainInput("");
@@ -409,9 +432,7 @@ export function OrderDetailModal({ order, open, onOpenChange }: Props) {
                   />
                 </div>
                 <p className="text-[10px] text-muted-foreground">
-                  {decEra
-                    ? `Ingresá el valor dealer/FOB en USD. La importación (${IMPORT_COST_PER_KG_USD} USD/kg) se suma aparte en el cálculo.`
-                    : "Ingresá el valor FOB en USD sin IVA (el IVA de importación computa como Crédito Fiscal y no incrementa el costo)."}
+                  {importCostHint}
                 </p>
               </div>
               <NumberField
@@ -427,11 +448,7 @@ export function OrderDetailModal({ order, open, onOpenChange }: Props) {
                 onChange={setWeightKgInput}
                 placeholder="0"
                 suffix="kg"
-                hint={
-                  decEra
-                    ? `Importación: ${IMPORT_COST_PER_KG_USD} USD/kg × ${formatMoney(dollarOfficial, "ARS")}/USD = ${formatMoney(IMPORT_COST_PER_KG_USD * dollarOfficial, "ARS")}/kg (más ${(IMPORT_COST_PCT_DEALER * 100).toFixed(1)}% del valor del repuesto)`
-                    : `${COURIER_USD_PER_KG} USD/kg × ${formatMoney(dollarOfficial, "ARS")}/USD = ${formatMoney(COURIER_USD_PER_KG * dollarOfficial, "ARS")}/kg`
-                }
+                hint={weightHint}
               />
               <NumberField
                 label="Precio del Dólar (ARS)"
@@ -483,9 +500,7 @@ export function OrderDetailModal({ order, open, onOpenChange }: Props) {
                   />
                 </div>
                 <p className="text-[10px] text-muted-foreground">
-                  {decEra
-                    ? `Ingresá el valor dealer/FOB en USD. La importación (${IMPORT_COST_PER_KG_USD} USD/kg) se suma aparte en el cálculo.`
-                    : "Ingresá el valor FOB en USD sin IVA (el IVA de importación computa como Crédito Fiscal y no incrementa el costo)."}
+                  {importCostHint}
                 </p>
               </div>
 
@@ -549,25 +564,26 @@ export function OrderDetailModal({ order, open, onOpenChange }: Props) {
                 <div className="text-[10px] font-medium uppercase tracking-wider text-muted-foreground">
                   Cálculo en vivo
                 </div>
-                {decEra && (
+                {(decEra || courierEra) && (
                   <span className="rounded-full bg-primary/10 px-2 py-0.5 text-[10px] font-medium text-primary">
-                    Esquema dic-2026
+                    {courierEra ? "Esquema ene-2027 · courier 37" : "Esquema dic-2026"}
                   </span>
                 )}
               </div>
 
-              {decBreakdown ? (
+              {modernBreakdown ? (
                 <BreakdownDec
+                  era={courierEra ? "courier37" : "forcom22"}
                   totalAmount={totalAmount}
-                  mlFeeAmount={decBreakdown.mlFeeAmount}
-                  iibb={decBreakdown.iibb}
-                  ivaNeto={decBreakdown.ivaNeto}
-                  importCostUSD={decBreakdown.importCostUSD}
-                  importCostPesoUSD={decBreakdown.importCostPesoUSD}
-                  importCostValorUSD={decBreakdown.importCostValorUSD}
-                  importCostARS={decBreakdown.importCostARS}
+                  mlFeeAmount={modernBreakdown.mlFeeAmount}
+                  iibb={modernBreakdown.iibb}
+                  ivaNeto={modernBreakdown.ivaNeto}
+                  importCostUSD={modernBreakdown.importCostUSD}
+                  importCostPesoUSD={modernBreakdown.importCostPesoUSD}
+                  importCostValorUSD={modernBreakdown.importCostValorUSD}
+                  importCostARS={modernBreakdown.importCostARS}
                   costNet={activeCostARS}
-                  mlEnvio={decBreakdown.mlEnvio}
+                  mlEnvio={modernBreakdown.mlEnvio}
                   weightKg={weightKg}
                   dollarRate={dollarOfficial}
                   gain={gain}
@@ -716,6 +732,7 @@ function Breakdown({
 }
 
 function BreakdownDec({
+  era,
   totalAmount,
   mlFeeAmount,
   iibb,
@@ -733,6 +750,7 @@ function BreakdownDec({
   currency,
   saleFeeFromApi,
 }: {
+  era: "forcom22" | "courier37";
   totalAmount: number;
   mlFeeAmount: number;
   iibb: number;
@@ -750,6 +768,7 @@ function BreakdownDec({
   currency: string;
   saleFeeFromApi: number | null;
 }) {
+  const isCourier = era === "courier37";
   return (
     <>
       <Row label="Precio de venta" value={formatMoney(totalAmount, currency)} />
@@ -761,16 +780,28 @@ function BreakdownDec({
       )}
       <Row label="IIBB (2,04%)" value={`− ${formatMoney(iibb, currency)}`} muted />
       <Row
-        label="IVA (9%)"
+        label={isCourier ? "IVA (10,5%)" : "IVA (9%)"}
         value={`− ${formatMoney(ivaNeto, currency)}`}
         muted
-        hint="IVA neto fijo (débito − crédito estimado)"
+        hint={
+          isCourier
+            ? "Débito 21/121 × 50% (beneficio provincial), sin crédito de importación"
+            : "IVA neto fijo (débito − crédito estimado)"
+        }
       />
       <Row
-        label={`Importación (${IMPORT_COST_PER_KG_USD} USD/kg + ${(IMPORT_COST_PCT_DEALER * 100).toFixed(1)}% del dealer)`}
+        label={
+          isCourier
+            ? `Importación (${COURIER37_IMPORT_COST_PER_KG_USD} USD/kg)`
+            : `Importación (${IMPORT_COST_PER_KG_USD} USD/kg + ${(IMPORT_COST_PCT_DEALER * 100).toFixed(1)}% del dealer)`
+        }
         value={`− ${formatMoney(importCostARS, currency)}`}
         muted
-        hint={`(${weightKg.toFixed(2)} kg × USD ${importCostPesoUSD.toFixed(2)} + USD ${importCostValorUSD.toFixed(2)} del valor × ${formatMoney(dollarRate, "ARS")}/USD)`}
+        hint={
+          isCourier
+            ? `(${weightKg.toFixed(2)} kg × USD ${importCostPesoUSD.toFixed(2)} × ${formatMoney(dollarRate, "ARS")}/USD)`
+            : `(${weightKg.toFixed(2)} kg × USD ${importCostPesoUSD.toFixed(2)} + USD ${importCostValorUSD.toFixed(2)} del valor × ${formatMoney(dollarRate, "ARS")}/USD)`
+        }
       />
       <Row label="Costo producto" value={`− ${formatMoney(costNet, currency)}`} muted />
       <Row label="Envío ML" value={`− ${formatMoney(mlEnvio, currency)}`} muted />

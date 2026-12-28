@@ -111,30 +111,12 @@ export async function syncShipmentsForOrder(orderId: number): Promise<number> {
 }
 
 export async function syncShipmentsForPaidOrders(limit = 50): Promise<number> {
-  const { getSupabase } = await import("../supabase");
-  const supabase = getSupabase();
-
-  // Find paid orders without shipments using Supabase
-  const { data: orders } = await supabase
-    .from("orders")
-    .select("id")
-    .in("status", ["paid", "confirmed", "partially_paid"])
-    .limit(limit);
-
-  if (!orders || orders.length === 0) return 0;
-
-  // Filter to orders that don't have shipments
-  const orderIds = orders.map((o) => o.id);
-  const { data: existingShipments } = await supabase
-    .from("shipments")
-    .select("order_id")
-    .in("order_id", orderIds);
-
-  const shippedOrderIds = new Set((existingShipments ?? []).map((s) => s.order_id));
-  const ordersWithoutShipments = orders.filter((o) => !shippedOrderIds.has(o.id));
+  const { getPaidOrderIdsWithoutShipments } = await import("../db");
+  const ordersWithoutShipments = await getPaidOrderIdsWithoutShipments(limit);
+  if (ordersWithoutShipments.length === 0) return 0;
 
   let total = 0;
-  for (const { id } of ordersWithoutShipments) {
+  for (const id of ordersWithoutShipments) {
     try {
       total += await syncShipmentsForOrder(id);
     } catch (err) {

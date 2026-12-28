@@ -2,16 +2,9 @@ import { NextResponse } from "next/server";
 import { searchOpenClaims, type MlClaim } from "@/lib/ml/claims";
 import { mlGet } from "@/lib/ml/client";
 import { NotAuthenticatedError } from "@/lib/ml/auth";
-import { getSupabase } from "@/lib/supabase";
+import { getShipmentsOrderMap, getOrdersLiteByIds, type OrderLite } from "@/lib/db";
 
-export interface OpenClaimOrder {
-  id: number;
-  buyer_nickname: string | null;
-  total_amount: number;
-  currency_id: string;
-  date_created: number;
-  items: Array<{ title: string }>;
-}
+export interface OpenClaimOrder extends OrderLite {}
 
 /**
  * GET /api/claims/open
@@ -21,7 +14,7 @@ export async function GET(): Promise<NextResponse> {
   try {
     const claims = await searchOpenClaims();
     const orderIds = await resolveOrderIds(claims);
-    const ordersById = await fetchOrdersByIds(orderIds);
+    const ordersById = await getOrdersLiteByIds(orderIds);
 
     const orders: OpenClaimOrder[] = orderIds.map((id) => {
       const row = ordersById.get(id);
@@ -59,26 +52,20 @@ async function resolveOrderIds(claims: MlClaim[]): Promise<number[]> {
     } else if (claim.resource === "payment") {
       paymentIds.push(claim.resource_id);
     } else {
-      // purchase/other — resource_id is not an order id; skip (no bogus chips)
       console.warn(`[claims] unmapped resource type: ${claim.resource} (claim ${claim.id})`);
     }
   }
 
-  // Shipments: DB first, ML fallback. Orders in pending state never had their
-  // shipment synced, so a DB-only lookup silently drops their claims.
+  // Shipments: DB first, ML fallback. Pending orders often lack a synced shipment.
   if (shipmentIds.length > 0) {
-    const supabase = getSupabase();
-    const foundInDb = new Set<number>();
-    for (const batch of chunk(shipmentIds, 100)) {
-      const { data } = await supabase.from("shipments").select("id, order_id").in("id", batch);
-      for (const row of (data as Array<{ id: number; order_id: number | null }> | null) ?? []) {
-        foundInDb.add(row.id);
-        const oid = row.order_id ?? null;
+    const map = await getShipmentsOrderMap(shipmentIds);
+    for (const sid of shipmentIds) {
+      if (map.has(sid)) {
+        const oid = map.get(sid);
         if (oid) orderIds.add(oid);
       }
     }
-
-    const missing = shipmentIds.filter((id) => !foundInDb.has(id));
+    const missing = shipmentIds.filter((id) => !map.has(id));
     const resolved = await Promise.allSettled(
       missing.map(async (sid) => {
         const ship = await mlGet<{ order_id?: number }>(`/shipments/${sid}`);
@@ -90,7 +77,6 @@ async function resolveOrderIds(claims: MlClaim[]): Promise<number[]> {
     }
   }
 
-  // Payment claims → resolve payment → order via ML (best effort).
   if (paymentIds.length > 0) {
     const resolved = await Promise.allSettled(
       paymentIds.map(async (pid) => {
@@ -104,49 +90,4 @@ async function resolveOrderIds(claims: MlClaim[]): Promise<number[]> {
   }
 
   return Array.from(orderIds);
-}
-
-async function fetchOrdersByIds(ids: number[]): Promise<Map<number, OpenClaimOrder>> {
-  const map = new Map<number, OpenClaimOrder>();
-  if (ids.length === 0) return map;
-
-  const supabase = getSupabase();
-  for (const batch of chunk(ids, 100)) {
-    const { data } = await supabase
-      .from("orders")
-      .select("id, buyer_nickname, total_amount, currency_id, date_created, items_json")
-      .in("id", batch);
-
-    for (const row of (data as Array<{
-      id: number;
-      buyer_nickname: string | null;
-      total_amount: number;
-      currency_id: string;
-      date_created: number;
-      items_json: string;
-    }> | null) ?? []) {
-      let items: Array<{ title: string }> = [];
-      try {
-        items = JSON.parse(row.items_json) as Array<{ title: string }>;
-      } catch {
-        items = [];
-      }
-      map.set(row.id, {
-        id: row.id,
-        buyer_nickname: row.buyer_nickname,
-        total_amount: row.total_amount,
-        currency_id: row.currency_id,
-        date_created: row.date_created,
-        items,
-      });
-    }
-  }
-
-  return map;
-}
-
-function chunk<T>(arr: T[], size: number): T[][] {
-  const out: T[][] = [];
-  for (let i = 0; i < arr.length; i += size) out.push(arr.slice(i, i + size));
-  return out;
 }

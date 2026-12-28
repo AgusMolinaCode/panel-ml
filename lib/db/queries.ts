@@ -1,10 +1,12 @@
-import { getSupabase } from '../supabase'
+import { getDb } from './index'
 import type { Order, OrderItem, OrderPayment, OrderShipping, Shipment } from './types'
 import { gainForOrder } from '../pricing'
 
 /**
- * Order statistics query layer.
- * All read-only; safe to call from server components and API routes.
+ * Read-only query layer over the local SQLite DB.
+ * Aggregations are done in JS with the SAME logic the Supabase version used,
+ * to preserve exact behaviour (ART date bucketing, currency-by-top-revenue,
+ * tag-based dispatch filtering, etc.). epoch-ms are stored as integers.
  */
 
 export interface OrderStats {
@@ -15,15 +17,13 @@ export interface OrderStats {
   byDay: Array<{ day: string; count: number; revenue: number }>
   avgDispatchTimeMs: number | null
   topBuyers: Array<{ buyer_id: number; buyer_nickname: string | null; count: number; total: number }>
-  /** Sum of ALL orders in range (including pending, cancelled, etc.) */
   grossSales: number
-  /** Breakdown of the gross sales into categories */
   grossBreakdown: {
-    processed: { count: number; revenue: number }      // paid+confirmed+partially_paid+delivered
-    pending: { count: number; revenue: number }        // payment_required+payment_in_process
-    pendingCancel: { count: number; revenue: number };  // pending_cancel (cancelación solicitada, espera reembolso)
-    cancelled: { count: number; revenue: number };   // cancelled+invalid
-  };
+    processed: { count: number; revenue: number }
+    pending: { count: number; revenue: number }
+    pendingCancel: { count: number; revenue: number }
+    cancelled: { count: number; revenue: number }
+  }
 }
 
 interface DateRange {
@@ -38,125 +38,84 @@ function statusIsRevenue(status: string): boolean {
 }
 
 export async function getOrderStats(range: DateRange): Promise<OrderStats> {
-  const supabase = getSupabase()
   const { fromMs, toMs } = range
 
-  // Headline numbers - total count
-  const { data: totalData } = await supabase
-    .from('orders')
-    .select('id')
-    .gte('date_created', fromMs)
-    .lte('date_created', toMs)
-  const total = totalData?.length ?? 0
+  interface Row {
+    id: number
+    status: string
+    total_amount: number
+    currency_id: string
+    date_created: number
+    date_closed: number | null
+    buyer_id: number | null
+    buyer_nickname: string | null
+  }
 
-  // Revenue row
-  const { data: revenueData } = await supabase
-    .from('orders')
-    .select('total_amount, currency_id')
-    .gte('date_created', fromMs)
-    .lte('date_created', toMs)
-    .in('status', ['paid', 'confirmed', 'partially_paid'])
+  const rows = getDb()
+    .prepare(
+      `SELECT id, status, total_amount, currency_id, date_created, date_closed, buyer_id, buyer_nickname
+       FROM orders WHERE date_created >= ? AND date_created <= ?`
+    )
+    .all(fromMs, toMs) as Row[]
 
+  // Headline total
+  const total = rows.length
+
+  // Revenue row (currency by top revenue)
   let totalRevenue = 0
   let currency = 'ARS'
-  if (revenueData && revenueData.length > 0) {
-    const currencyMap = new Map<string, number>()
-    for (const row of revenueData as Array<{ total_amount: number; currency_id: string }>) {
-      const current = currencyMap.get(row.currency_id) ?? 0
-      currencyMap.set(row.currency_id, current + row.total_amount)
-    }
-    const sorted = Array.from(currencyMap.entries()).sort((a, b) => b[1] - a[1])
-    if (sorted.length > 0) {
-      currency = sorted[0][0]
-      totalRevenue = sorted[0][1]
-    }
+  const currencyMap = new Map<string, number>()
+  for (const row of rows) {
+    if (!statusIsRevenue(row.status)) continue
+    currencyMap.set(row.currency_id, (currencyMap.get(row.currency_id) ?? 0) + row.total_amount)
+  }
+  const sortedCurrency = Array.from(currencyMap.entries()).sort((a, b) => b[1] - a[1])
+  if (sortedCurrency.length > 0) {
+    currency = sortedCurrency[0][0]
+    totalRevenue = sortedCurrency[0][1]
   }
 
   // By status
-  const { data: statusData } = await supabase
-    .from('orders')
-    .select('status, total_amount')
-    .gte('date_created', fromMs)
-    .lte('date_created', toMs)
-
   const byStatusMap = new Map<string, { count: number; revenue: number }>()
-  if (statusData) {
-    for (const row of statusData as Array<{ status: string; total_amount: number }>) {
-      const current = byStatusMap.get(row.status) ?? { count: 0, revenue: 0 }
-      byStatusMap.set(row.status, {
-        count: current.count + 1,
-        revenue: current.revenue + row.total_amount
-      })
-    }
+  for (const row of rows) {
+    const cur = byStatusMap.get(row.status) ?? { count: 0, revenue: 0 }
+    byStatusMap.set(row.status, { count: cur.count + 1, revenue: cur.revenue + row.total_amount })
   }
   const byStatus = Array.from(byStatusMap.entries())
     .map(([status, data]) => ({ status, ...data }))
     .sort((a, b) => b.count - a.count)
 
-  // By day (date in ART, UTC-3) - using raw SQL with to_char for date formatting
-  const { data: dayData } = await supabase
-    .from('orders')
-    .select('date_created, status, total_amount')
-    .gte('date_created', fromMs)
-    .lte('date_created', toMs)
-
+  // By day (ART, UTC-3)
   const byDayMap = new Map<string, { count: number; revenue: number }>()
-  if (dayData) {
-    for (const row of dayData as Array<{ date_created: number; status: string; total_amount: number }>) {
-      const date = new Date(row.date_created)
-      date.setHours(date.getHours() - 3) // ART is UTC-3
-      const day = date.toISOString().split('T')[0]
-      const current = byDayMap.get(day) ?? { count: 0, revenue: 0 }
-      byDayMap.set(day, {
-        count: current.count + 1,
-        revenue: current.revenue + (statusIsRevenue(row.status) ? row.total_amount : 0)
-      })
-    }
+  for (const row of rows) {
+    const date = new Date(row.date_created)
+    date.setHours(date.getHours() - 3)
+    const day = date.toISOString().split('T')[0]
+    const cur = byDayMap.get(day) ?? { count: 0, revenue: 0 }
+    byDayMap.set(day, { count: cur.count + 1, revenue: cur.revenue + (statusIsRevenue(row.status) ? row.total_amount : 0) })
   }
   const byDay = Array.from(byDayMap.entries())
     .map(([day, data]) => ({ day, ...data }))
     .sort((a, b) => a.day.localeCompare(b.day))
 
-  // Avg dispatch time (only for orders with date_closed set)
-  const { data: dispatchData } = await supabase
-    .from('orders')
-    .select('date_created, date_closed, status')
-    .gte('date_created', fromMs)
-    .lte('date_created', toMs)
-    .not('date_closed', 'is', null)
-    .in('status', ['paid', 'confirmed', 'partially_paid'])
-
+  // Avg dispatch time (revenue status, date_closed set)
   let avgDispatchTimeMs: number | null = null
-  if (dispatchData && dispatchData.length > 0) {
-    let totalDispatch = 0
-    let count = 0
-    for (const row of dispatchData as Array<{ date_created: number; date_closed: number | null; status: string }>) {
-      if (row.date_closed) {
-        totalDispatch += row.date_closed - row.date_created
-        count++
-      }
+  let totalDispatch = 0
+  let dispatchCount = 0
+  for (const row of rows) {
+    if (row.date_closed && statusIsRevenue(row.status)) {
+      totalDispatch += row.date_closed - row.date_created
+      dispatchCount++
     }
-    avgDispatchTimeMs = count > 0 ? totalDispatch / count : null
   }
+  avgDispatchTimeMs = dispatchCount > 0 ? totalDispatch / dispatchCount : null
 
   // Top buyers
-  const { data: buyersData } = await supabase
-    .from('orders')
-    .select('buyer_id, buyer_nickname, total_amount')
-    .gte('date_created', fromMs)
-    .lte('date_created', toMs)
-    .not('buyer_id', 'is', null)
-
   const buyersMap = new Map<number, { buyer_nickname: string | null; count: number; total: number }>()
-  if (buyersData) {
-    for (const row of buyersData as Array<{ buyer_id: number; buyer_nickname: string | null; total_amount: number }>) {
-      const current = buyersMap.get(row.buyer_id) ?? { buyer_nickname: row.buyer_nickname, count: 0, total: 0 }
-      buyersMap.set(row.buyer_id, {
-        buyer_nickname: row.buyer_nickname,
-        count: current.count + 1,
-        total: current.total + row.total_amount
-      })
-    }
+  for (const row of rows) {
+    if (row.buyer_id == null) continue
+    const cur = buyersMap.get(row.buyer_id) ?? { buyer_nickname: row.buyer_nickname, count: 0, total: 0 }
+    buyersMap.set(row.buyer_id, { buyer_nickname: row.buyer_nickname, count: cur.count + 1, total: cur.total + row.total_amount })
   }
   const topBuyers = Array.from(buyersMap.entries())
     .map(([buyer_id, data]) => ({ buyer_id, ...data }))
@@ -164,53 +123,21 @@ export async function getOrderStats(range: DateRange): Promise<OrderStats> {
     .slice(0, 10)
 
   // Gross sales breakdown
-  const { data: processedData } = await supabase
-    .from('orders')
-    .select('total_amount')
-    .gte('date_created', fromMs)
-    .lte('date_created', toMs)
-    .in('status', ['paid', 'confirmed', 'partially_paid', 'delivered'])
-  const processed = processedData ?? []
-  const processedRow = {
-    count: processed.length,
-    revenue: (processed as Array<{ total_amount: number }>).reduce((sum, r) => sum + r.total_amount, 0)
+  const sumStatuses = (statuses: string[]) => {
+    let count = 0
+    let revenue = 0
+    for (const row of rows) {
+      if (statuses.includes(row.status)) {
+        count++
+        revenue += row.total_amount
+      }
+    }
+    return { count, revenue }
   }
-
-  const { data: pendingData } = await supabase
-    .from('orders')
-    .select('total_amount')
-    .gte('date_created', fromMs)
-    .lte('date_created', toMs)
-    .in('status', ['payment_required', 'payment_in_process'])
-  const pending = pendingData ?? []
-  const pendingRow = {
-    count: pending.length,
-    revenue: (pending as Array<{ total_amount: number }>).reduce((sum, r) => sum + r.total_amount, 0)
-  }
-
-  const { data: pendingCancelData } = await supabase
-    .from('orders')
-    .select('total_amount')
-    .gte('date_created', fromMs)
-    .lte('date_created', toMs)
-    .eq('status', 'pending_cancel')
-  const pendingCancel = pendingCancelData ?? []
-  const pendingCancelRow = {
-    count: pendingCancel.length,
-    revenue: (pendingCancel as Array<{ total_amount: number }>).reduce((sum, r) => sum + r.total_amount, 0)
-  }
-
-  const { data: cancelledData } = await supabase
-    .from('orders')
-    .select('total_amount')
-    .gte('date_created', fromMs)
-    .lte('date_created', toMs)
-    .in('status', ['cancelled', 'invalid'])
-  const cancelled = cancelledData ?? []
-  const cancelledRow = {
-    count: cancelled.length,
-    revenue: (cancelled as Array<{ total_amount: number }>).reduce((sum, r) => sum + r.total_amount, 0)
-  }
+  const processedRow = sumStatuses(['paid', 'confirmed', 'partially_paid', 'delivered'])
+  const pendingRow = sumStatuses(['payment_required', 'payment_in_process'])
+  const pendingCancelRow = sumStatuses(['pending_cancel'])
+  const cancelledRow = sumStatuses(['cancelled', 'invalid'])
 
   const grossSales = processedRow.revenue + pendingRow.revenue + pendingCancelRow.revenue + cancelledRow.revenue
 
@@ -237,7 +164,7 @@ export interface OrdersQueryOptions {
   toMs?: number
   statuses?: string[]
   claimStatus?: 'opened' | 'closed' | null
-  search?: string // matches order id (numeric) or buyer nickname
+  search?: string
   limit?: number
   offset?: number
   sortBy?: 'date_created' | 'total_amount' | 'status' | 'id'
@@ -251,70 +178,30 @@ export interface OrdersResult {
   offset: number
 }
 
-export async function queryOrders(opts: OrdersQueryOptions = {}): Promise<OrdersResult> {
-  const supabase = getSupabase()
-  const conditions: string[] = []
-  const params: unknown[] = []
+interface RawOrderRow {
+  id: number
+  status: string
+  status_detail: string | null
+  date_created: number
+  date_closed: number | null
+  last_updated: number | null
+  total_amount: number
+  currency_id: string
+  buyer_id: number | null
+  buyer_nickname: string | null
+  items_json: string
+  payments_json: string | null
+  shipping_json: string | null
+  tags_json: string
+  listing_type_id: string | null
+  sale_fee: number | null
+  claim_status: string | null
+  raw_json: string
+  synced_at: number
+}
 
-  let query = supabase.from('orders').select('*', { count: 'exact' })
-
-  if (opts.fromMs !== undefined) {
-    query = query.gte('date_created', opts.fromMs)
-  }
-  if (opts.toMs !== undefined) {
-    query = query.lte('date_created', opts.toMs)
-  }
-  if (opts.statuses && opts.statuses.length > 0) {
-    query = query.in('status', opts.statuses)
-  }
-  if (opts.claimStatus !== undefined) {
-    query = query.eq('claim_status', opts.claimStatus)
-  }
-  if (opts.search) {
-    const s = opts.search.trim()
-    if (s.length > 0) {
-      if (/^\d+$/.test(s)) {
-        query = query.or(`id.eq.${parseInt(s, 10)},buyer_nickname.ilike.%${s}%`)
-      } else {
-        query = query.ilike('buyer_nickname', `%${s}%`)
-      }
-    }
-  }
-
-  const limit = Math.min(opts.limit ?? 50, 500)
-  const offset = Math.max(opts.offset ?? 0, 0)
-  const sortBy = opts.sortBy ?? 'date_created'
-  const sortDir = opts.sortDir === 'asc' ? true : false
-
-  query = query.order(sortBy, { ascending: sortDir }).range(offset, offset + limit - 1)
-
-  const { data, count } = await query
-
-  interface RawOrderRow {
-    id: number
-    status: string
-    status_detail: string | null
-    date_created: number
-    date_closed: number | null
-    last_updated: number | null
-    total_amount: number
-    currency_id: string
-    buyer_id: number | null
-    buyer_nickname: string | null
-    items_json: string
-    payments_json: string | null
-    shipping_json: string | null
-    raw_json: string
-    synced_at: number
-    tags_json: string
-    listing_type_id: string | null
-    sale_fee: number | null
-    claim_status: string | null
-  }
-
-  const rows = (data as RawOrderRow[]) || []
-
-  const orders: Order[] = rows.map((row) => ({
+function mapRawOrder(row: RawOrderRow): Order {
+  return {
     id: row.id,
     status: row.status,
     status_detail: row.status_detail ?? undefined,
@@ -333,9 +220,65 @@ export async function queryOrders(opts: OrdersQueryOptions = {}): Promise<Orders
     sale_fee: row.sale_fee ?? null,
     claim_status: (row.claim_status as 'opened' | 'closed' | null) ?? null,
     synced_at: row.synced_at,
-  }))
+  }
+}
 
-  return { orders, total: count ?? 0, limit, offset }
+const SORTABLE: Record<string, string> = {
+  date_created: 'date_created',
+  total_amount: 'total_amount',
+  status: 'status',
+  id: 'id',
+}
+
+export async function queryOrders(opts: OrdersQueryOptions = {}): Promise<OrdersResult> {
+  const db = getDb()
+  const where: string[] = []
+  const params: unknown[] = []
+
+  if (opts.fromMs !== undefined) {
+    where.push('date_created >= ?')
+    params.push(opts.fromMs)
+  }
+  if (opts.toMs !== undefined) {
+    where.push('date_created <= ?')
+    params.push(opts.toMs)
+  }
+  if (opts.statuses && opts.statuses.length > 0) {
+    where.push(`status IN (${opts.statuses.map(() => '?').join(', ')})`)
+    params.push(...opts.statuses)
+  }
+  if (opts.claimStatus !== undefined) {
+    if (opts.claimStatus === null) where.push('claim_status IS NULL')
+    else {
+      where.push('claim_status = ?')
+      params.push(opts.claimStatus)
+    }
+  }
+  if (opts.search) {
+    const s = opts.search.trim()
+    if (s.length > 0) {
+      if (/^\d+$/.test(s)) {
+        where.push('(id = ? OR buyer_nickname LIKE ?)')
+        params.push(parseInt(s, 10), `%${s}%`)
+      } else {
+        where.push('buyer_nickname LIKE ?')
+        params.push(`%${s}%`)
+      }
+    }
+  }
+
+  const whereSql = where.length > 0 ? `WHERE ${where.join(' AND ')}` : ''
+  const limit = Math.min(opts.limit ?? 50, 500)
+  const offset = Math.max(opts.offset ?? 0, 0)
+  const sortCol = SORTABLE[opts.sortBy ?? 'date_created'] ?? 'date_created'
+  const dir = opts.sortDir === 'asc' ? 'ASC' : 'DESC'
+
+  const total = (db.prepare(`SELECT COUNT(*) AS c FROM orders ${whereSql}`).get(...params) as { c: number }).c
+  const rows = db
+    .prepare(`SELECT * FROM orders ${whereSql} ORDER BY ${sortCol} ${dir} LIMIT ? OFFSET ?`)
+    .all(...params, limit, offset) as RawOrderRow[]
+
+  return { orders: rows.map(mapRawOrder), total, limit, offset }
 }
 
 // ---------- Shipments queries ----------
@@ -347,42 +290,12 @@ export interface ShipmentWithOrder extends Shipment {
   currency_id: string
   date_order_created: number
   items_summary: string
-  /** Tags from the order (paid, not_delivered, delivered, etc.) */
   tags: string[]
-  /** Listing type id (gold_special=Premium, gold_pro=Clásica, free, etc.) */
   listing_type_id: string | null
 }
 
-/** Shipments that need to be dispatched (or are overdue), joined with order data.
- *  Strict filter: orders must have BOTH tags 'paid' AND 'not_delivered',
- *  and must NOT have 'delivered', 'not_paid', 'fraud_risk_detected', or 'cancelled'.
- *  Sorted by order's date_created DESC (most recent first).
- */
 export async function getShipmentsToDispatch(): Promise<ShipmentWithOrder[]> {
-  const supabase = getSupabase()
-
-  // Get all shipments with their orders
-  const { data } = await supabase
-    .from('shipments')
-    .select(`
-      *,
-      orders:order_id (
-        buyer_nickname,
-        buyer_id,
-        total_amount,
-        currency_id,
-        date_created,
-        items_json,
-        tags_json,
-        listing_type_id
-      )
-    `)
-    .not('status', 'in', '("cancelled","closed","not_delivered")')
-    .order('date_created', { ascending: false, foreignTable: 'orders' })
-
-  if (!data) return []
-
-  const rows = data as Array<{
+  interface Row {
     id: number
     order_id: number
     status: string
@@ -402,33 +315,39 @@ export async function getShipmentsToDispatch(): Promise<ShipmentWithOrder[]> {
     date_first_printed: number | null
     date_delivered: number | null
     synced_at: number
-    orders: {
-      buyer_nickname: string | null
-      buyer_id: number | null
-      total_amount: number
-      currency_id: string
-      date_created: number
-      items_json: string
-      tags_json: string
-      listing_type_id: string | null
-    } | null
-  }>
+    buyer_nickname: string | null
+    buyer_id: number | null
+    o_total_amount: number
+    currency_id: string
+    date_order_created: number
+    items_json: string
+    tags_json: string
+    listing_type_id: string | null
+  }
+
+  const rows = getDb()
+    .prepare(
+      `SELECT s.*,
+              o.buyer_nickname, o.buyer_id,
+              o.total_amount AS o_total_amount, o.currency_id,
+              o.date_created AS date_order_created, o.items_json, o.tags_json, o.listing_type_id
+       FROM shipments s
+       JOIN orders o ON o.id = s.order_id
+       WHERE s.status NOT IN ('cancelled','closed','not_delivered')
+       ORDER BY o.date_created DESC`
+    )
+    .all() as Row[]
 
   const result: ShipmentWithOrder[] = []
 
   for (const row of rows) {
-    if (!row.orders) continue
-    const order = row.orders
-
-    // Parse tags
     let tags: string[] = []
     try {
-      tags = order.tags_json ? JSON.parse(order.tags_json) : []
+      tags = row.tags_json ? JSON.parse(row.tags_json) : []
     } catch {
       tags = []
     }
 
-    // Filter: must have 'paid' and 'not_delivered', must NOT have 'delivered', 'not_paid', 'fraud_risk_detected', or 'cancelled'
     const hasPaid = tags.includes('paid')
     const hasNotDelivered = tags.includes('not_delivered')
     const hasDelivered = tags.includes('delivered')
@@ -440,10 +359,9 @@ export async function getShipmentsToDispatch(): Promise<ShipmentWithOrder[]> {
       continue
     }
 
-    // Parse items
     let items: OrderItem[] = []
     try {
-      items = order.items_json ? JSON.parse(order.items_json) : []
+      items = row.items_json ? JSON.parse(row.items_json) : []
     } catch {
       items = []
     }
@@ -468,14 +386,14 @@ export async function getShipmentsToDispatch(): Promise<ShipmentWithOrder[]> {
       date_first_printed: row.date_first_printed,
       date_delivered: row.date_delivered,
       synced_at: row.synced_at,
-      buyer_nickname: order.buyer_nickname,
-      buyer_id: order.buyer_id,
-      total_amount: order.total_amount,
-      currency_id: order.currency_id,
-      date_order_created: order.date_created,
+      buyer_nickname: row.buyer_nickname,
+      buyer_id: row.buyer_id,
+      total_amount: row.o_total_amount,
+      currency_id: row.currency_id,
+      date_order_created: row.date_order_created,
       items_summary: items.map((i) => `${i.quantity}× ${i.title}`).join(', '),
       tags,
-      listing_type_id: order.listing_type_id ?? null,
+      listing_type_id: row.listing_type_id ?? null,
     })
   }
 
@@ -498,34 +416,21 @@ export interface VisitSummary {
 }
 
 export async function getUserVisitSummary(days = 30): Promise<VisitSummary> {
-  const supabase = getSupabase()
-  const { data } = await supabase
-    .from('item_visits')
-    .select('date, total')
-    .eq('item_id', '__user__')
-    .order('date', { ascending: false })
-    .limit(days)
+  const rows = getDb()
+    .prepare(
+      `SELECT date, total FROM item_visits WHERE item_id = '__user__' ORDER BY date DESC LIMIT ?`
+    )
+    .all(days) as VisitDay[]
 
-  const rows = (data as VisitDay[]) || []
-
-  // Reverse so the chart can read left-to-right
   const chronological = [...rows].reverse()
   const total = chronological.reduce((sum, d) => sum + d.total, 0)
   const dailyAvg = chronological.length > 0 ? total / chronological.length : 0
   const sorted = [...chronological].sort((a, b) => b.total - a.total)
   const bestDay = sorted[0] && sorted[0].total > 0 ? sorted[0] : null
   const worstDay =
-    sorted[sorted.length - 1] && sorted[sorted.length - 1].total > 0
-      ? sorted[sorted.length - 1]
-      : null
+    sorted[sorted.length - 1] && sorted[sorted.length - 1].total > 0 ? sorted[sorted.length - 1] : null
 
-  return {
-    totalLast30: total,
-    dailyAvg,
-    bestDay,
-    worstDay,
-    days: chronological,
-  }
+  return { totalLast30: total, dailyAvg, bestDay, worstDay, days: chronological }
 }
 
 // ---------- Intent (payment_required / payment_in_process) ----------
@@ -542,17 +447,13 @@ export interface IntentOrder {
 }
 
 export async function getIntentOrders(): Promise<IntentOrder[]> {
-  const supabase = getSupabase()
-  const { data } = await supabase
-    .from('orders')
-    .select('id, status, date_created, total_amount, currency_id, buyer_nickname, buyer_id, items_json')
-    .in('status', ['payment_required', 'payment_in_process'])
-    .order('date_created', { ascending: false })
-    .limit(50)
-
-  const rows = data || []
-
-  return rows.map((r: {
+  const rows = getDb()
+    .prepare(
+      `SELECT id, status, date_created, total_amount, currency_id, buyer_nickname, buyer_id, items_json
+       FROM orders WHERE status IN ('payment_required','payment_in_process')
+       ORDER BY date_created DESC LIMIT 50`
+    )
+    .all() as Array<{
     id: number
     status: string
     date_created: number
@@ -561,7 +462,9 @@ export async function getIntentOrders(): Promise<IntentOrder[]> {
     buyer_nickname: string | null
     buyer_id: number | null
     items_json: string
-  }) => {
+  }>
+
+  return rows.map((r) => {
     const items: OrderItem[] = JSON.parse(r.items_json)
     return {
       id: r.id,
@@ -585,88 +488,65 @@ export interface MonthlyGain {
 }
 
 export async function getMonthlyGains(fromMs: number, toMs: number): Promise<MonthlyGain[]> {
-  const supabase = getSupabase()
-
-  const { data } = await supabase
-    .from('orders')
-    .select(`
-      id,
-      date_created,
-      total_amount,
-      sale_fee,
-      status,
-      order_costs (
-        cost,
-        logistic_mode,
-        weight_kg,
-        ml_fee_pct,
-        gain as stored_gain,
-        ml_envio,
-        dollar_rate
-      )
-    `)
-    .gte('date_created', fromMs)
-    .lte('date_created', toMs)
-    .in('status', ['paid', 'confirmed', 'partially_paid', 'delivered'])
-
-  const rows = data as Array<{
+  interface Row {
     id: number
     date_created: number
     total_amount: number
     sale_fee: number | null
     status: string
-    order_costs: {
-      cost: number | null
-      logistic_mode: string | null
-      weight_kg: number | null
-      ml_fee_pct: number | null
-      stored_gain: number | null
-      ml_envio: number | null
-      dollar_rate: number | null
-    } | null
-  }> | null
+    oc_order_id: number | null
+    cost: number | null
+    logistic_mode: string | null
+    weight_kg: number | null
+    ml_fee_pct: number | null
+    stored_gain: number | null
+    ml_envio: number | null
+    dollar_rate: number | null
+  }
 
-  if (!rows) return []
+  const rows = getDb()
+    .prepare(
+      `SELECT o.id, o.date_created, o.total_amount, o.sale_fee, o.status,
+              oc.order_id AS oc_order_id, oc.cost, oc.logistic_mode, oc.weight_kg,
+              oc.ml_fee_pct, oc.gain AS stored_gain, oc.ml_envio, oc.dollar_rate
+       FROM orders o
+       LEFT JOIN order_costs oc ON oc.order_id = o.id
+       WHERE o.date_created >= ? AND o.date_created <= ?
+         AND o.status IN ('paid','confirmed','partially_paid','delivered')`
+    )
+    .all(fromMs, toMs) as Row[]
 
   const monthMap = new Map<string, MonthlyGain>()
 
   for (const row of rows) {
-    // Convert to ART date for month grouping
     const date = new Date(row.date_created)
-    date.setHours(date.getHours() - 3) // ART is UTC-3
-    const month = date.toISOString().substring(0, 7) // YYYY-MM format
+    date.setHours(date.getHours() - 3)
+    const month = date.toISOString().substring(0, 7)
 
     if (!monthMap.has(month)) {
-      monthMap.set(month, {
-        month,
-        orderCount: 0,
-        totalSales: 0,
-        totalCosts: 0,
-        totalGain: 0,
-      })
+      monthMap.set(month, { month, orderCount: 0, totalSales: 0, totalCosts: 0, totalGain: 0 })
     }
 
-    if (!row.order_costs || (row.order_costs.cost == null && row.order_costs.stored_gain == null)) continue
+    const hasCost = row.oc_order_id != null && (row.cost != null || row.stored_gain != null)
+    if (!hasCost) continue
 
     const m = monthMap.get(month)!
-    const oc = row.order_costs
-
-    // Ganancia manual prioriza. Si no: fórmula nueva desde ago-2026
-    const orderGain = oc.stored_gain != null
-      ? oc.stored_gain
-      : gainForOrder(row.date_created, {
-          totalAmount: row.total_amount,
-          saleFee: row.sale_fee,
-          mlFeePct: oc.ml_fee_pct,
-          costARS: oc.cost ?? 0,
-          mlEnvio: oc.ml_envio,
-          weightKg: oc.weight_kg,
-          dollarRate: oc.dollar_rate,
-        })
+    const orderGain =
+      row.stored_gain != null
+        ? row.stored_gain
+        : gainForOrder(row.date_created, {
+            totalAmount: row.total_amount,
+            saleFee: row.sale_fee,
+            mlFeePct: row.ml_fee_pct,
+            costARS: row.cost ?? 0,
+            mlEnvio: row.ml_envio,
+            weightKg: row.weight_kg,
+            dollarRate: row.dollar_rate,
+          })
 
     m.orderCount++
     m.totalSales += row.total_amount
-    m.totalCosts += oc.cost ?? 0
+    m.totalCosts += row.cost ?? 0
     m.totalGain += orderGain
   }
 

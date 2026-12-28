@@ -13,9 +13,8 @@
  *      to respect ML rate limits without being too slow.
  */
 
-import { getSupabase } from "../lib/supabase";
 import { getOrderClaimStatus } from "../lib/ml/claims";
-import { updateOrderClaimStatus } from "../lib/db";
+import { updateOrderClaimStatus, getClaimSyncOrderIds } from "../lib/db";
 
 const LOOKBACK_DAYS = 90;
 const RECENT_ORDERS_LIMIT = 75;
@@ -23,27 +22,7 @@ const BATCH_SIZE = 5;
 const BATCH_DELAY_MS = 100;
 
 export async function runSyncClaims(): Promise<{ checked: number; withClaims: number }> {
-  const supabase = getSupabase();
-  const cutoff = Date.now() - LOOKBACK_DAYS * 24 * 60 * 60 * 1000;
-
-  const [{ data: activeClaims }, { data: recentOrders }] = await Promise.all([
-    // Orders that currently have a claim — must be re-checked to detect closure.
-    supabase.from("orders").select("id").not("claim_status", "is", null),
-    // Recent orders without a claim — catch newly opened claims.
-    supabase
-      .from("orders")
-      .select("id")
-      .gte("date_created", cutoff)
-      .is("claim_status", null)
-      .order("date_created", { ascending: false })
-      .limit(RECENT_ORDERS_LIMIT),
-  ]);
-
-  const orderIds = new Set<number>();
-  for (const o of (activeClaims as Array<{ id: number }>) || []) orderIds.add(o.id);
-  for (const o of (recentOrders as Array<{ id: number }>) || []) orderIds.add(o.id);
-
-  const ids = Array.from(orderIds);
+  const ids = await getClaimSyncOrderIds(LOOKBACK_DAYS, RECENT_ORDERS_LIMIT);
   let withClaims = 0;
 
   for (let i = 0; i < ids.length; i += BATCH_SIZE) {

@@ -29,6 +29,7 @@ CREATE TABLE IF NOT EXISTS orders (
   shipping_json TEXT,
   tags_json TEXT NOT NULL DEFAULT '[]',
   listing_type_id TEXT,
+  sale_fee REAL,
   claim_status TEXT,
   raw_json TEXT NOT NULL DEFAULT '{}',
   synced_at INTEGER NOT NULL DEFAULT (unixepoch() * 1000)
@@ -107,6 +108,8 @@ CREATE TABLE IF NOT EXISTS order_costs (
   -- Cotización USD (ARS/USD) usada al guardar: courier y costo USD→ARS
   dollar_rate REAL,
   row_color TEXT,
+  manual_cost_input TEXT,
+  manual_cost_currency TEXT,
   updated_at INTEGER NOT NULL DEFAULT (unixepoch() * 1000)
 );
 
@@ -126,4 +129,24 @@ CREATE TRIGGER IF NOT EXISTS trg_monthly_expenses_updated
 AFTER UPDATE ON monthly_expenses
 BEGIN
   UPDATE monthly_expenses SET updated_at = unixepoch() * 1000 WHERE id = NEW.id;
+END;
+
+-- Repairs (ingresos por reparaciones controlados por el usuario)
+CREATE TABLE IF NOT EXISTS repairs (
+  id TEXT PRIMARY KEY,
+  month TEXT NOT NULL,
+  date INTEGER NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  amount REAL NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL DEFAULT (unixepoch() * 1000),
+  updated_at INTEGER NOT NULL DEFAULT (unixepoch() * 1000)
+);
+
+CREATE INDEX IF NOT EXISTS idx_repairs_month ON repairs(month);
+CREATE INDEX IF NOT EXISTS idx_repairs_date ON repairs(date DESC);
+
+CREATE TRIGGER IF NOT EXISTS trg_repairs_updated
+AFTER UPDATE ON repairs
+BEGIN
+  UPDATE repairs SET updated_at = unixepoch() * 1000 WHERE id = NEW.id;
 END;

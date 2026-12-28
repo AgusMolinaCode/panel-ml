@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { getSupabase } from "@/lib/supabase";
+import { getOrdersForIvaSummary, getOrderCostsBulk } from "@/lib/db";
 
 const IVA_RATE = 0.21;
 const IVA_FRACTION = IVA_RATE / (1 + IVA_RATE);
@@ -43,16 +43,8 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
 
     const { fromMs, toMs } = getMonthRange(year, month);
 
-    const supabase = getSupabase();
-
-    // Fetch orders and costs separately, join in application code
-    const { data: orders } = await supabase
-      .from("orders")
-      .select("id, date_created, total_amount, status, sale_fee")
-      .gte("date_created", fromMs)
-      .lte("date_created", toMs)
-      .in("status", ["paid", "confirmed", "partially_paid", "delivered"])
-      .order("date_created", { ascending: true });
+    // Fetch orders and costs locally, join in application code
+    const orders = await getOrdersForIvaSummary(fromMs, toMs);
 
     if (!orders || orders.length === 0) {
       // No orders in this month
@@ -75,12 +67,7 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
     }
 
     const orderIds = orders.map((o) => o.id);
-    const { data: costs } = await supabase
-      .from("order_costs")
-      .select("order_id, cost, ml_envio, weight_kg, dollar_rate")
-      .in("order_id", orderIds);
-
-    const costMap = new Map((costs ?? []).map((c) => [c.order_id, c]));
+    const costMap = await getOrderCostsBulk(orderIds);
 
     const rows: OrderWithCost[] = orders.map((o) => {
       const c = costMap.get(o.id);
